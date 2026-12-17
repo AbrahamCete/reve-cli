@@ -8,32 +8,49 @@ import (
 )
 
 // NormalizeStats maps the raw Spanish titles from GET /stats into typed counts.
-// Returns an UpstreamError if no recognized REVE stat entries are present.
+// Returns an UpstreamError if any of the four expected REVE metrics is missing
+// so renamed upstream titles never surface as fabricated zero national counts.
 func NormalizeStats(items []RawStatItem) (Stats, error) {
 	s := Stats{RawItems: items}
-	recognized := 0
+	var hasOperators, hasLocations, hasChargers, hasConnectors bool
 	for _, it := range items {
 		switch strings.ToLower(strings.TrimSpace(it.Title)) {
 		case "operadores":
 			s.Operators = it.Count
 			s.OperatorsOCPI = it.CountOCPI
-			recognized++
+			hasOperators = true
 		case "emplazamientos":
 			s.Locations = it.Count
 			s.LocationsOCPI = it.CountOCPI
-			recognized++
+			hasLocations = true
 		case "puntos de recarga":
 			s.Chargers = it.Count
 			s.ChargersOCPI = it.CountOCPI
-			recognized++
+			hasChargers = true
 		case "conectores":
 			s.Connectors = it.Count
 			s.ConnectorsOCPI = it.CountOCPI
-			recognized++
+			hasConnectors = true
 		}
 	}
-	if recognized == 0 {
-		return Stats{}, &UpstreamError{Detail: "stats response contained no recognized REVE metrics"}
+	var missing []string
+	if !hasOperators {
+		missing = append(missing, "operadores")
+	}
+	if !hasLocations {
+		missing = append(missing, "emplazamientos")
+	}
+	if !hasChargers {
+		missing = append(missing, "puntos de recarga")
+	}
+	if !hasConnectors {
+		missing = append(missing, "conectores")
+	}
+	if len(missing) > 0 {
+		return Stats{}, &UpstreamError{
+			StatusCode: 200,
+			Detail:     "stats response missing expected REVE metrics: " + strings.Join(missing, ", "),
+		}
 	}
 	return s, nil
 }
@@ -122,7 +139,10 @@ func normalizeLocationWithCriteria(raw RawLocation, center *Point, criteria *Mat
 
 		evseMatchesCriteria := false
 		for _, rc := range rawEVSE.Connectors {
-			powerKW := round4(float64(rc.MaxElectricPower) / 1000.0)
+			powerKW := 0.0
+			if rc.MaxElectricPower.Valid && rc.MaxElectricPower.Value > 0 {
+				powerKW = round4(rc.MaxElectricPower.Value / 1000.0)
+			}
 			if powerKW > loc.MaxPowerKW {
 				loc.MaxPowerKW = powerKW
 			}
@@ -287,10 +307,13 @@ func extractEnergyPrice(wrappers []RawTariffWrapper) (withVAT, exVAT, vatPct *fl
 func NormalizeRoutePlan(origin, dest Point, requestedMinDestSOC float64, raw RawRouteResponse) (RoutePlan, error) {
 	distinct := HaversineMeters(origin.Lat, origin.Lon, dest.Lat, dest.Lon) > 50.0
 	if distinct {
-		if len(raw.Legs) == 0 || float64(raw.Duration) <= 0 {
+		if len(raw.Legs) == 0 || !raw.Duration.Valid || raw.Duration.Value <= 0 {
 			return RoutePlan{}, &NoRouteError{Reason: "upstream returned an empty route (0 legs or 0 duration)"}
 		}
-		arrivalSOC := float64(raw.ChargeAtDestination)
+		if !raw.ChargeAtDestination.Valid {
+			return RoutePlan{}, &UpstreamError{StatusCode: 200, Detail: "route response missing charge_at_destination"}
+		}
+		arrivalSOC := raw.ChargeAtDestination.Value
 		if arrivalSOC < 0 || arrivalSOC < requestedMinDestSOC-1.0 {
 			return RoutePlan{}, &NoRouteError{
 				Reason: "upstream route is infeasible (arrival SoC below requested minimum)",
@@ -298,14 +321,20 @@ func NormalizeRoutePlan(origin, dest Point, requestedMinDestSOC float64, raw Raw
 		}
 	}
 
+	var costEUR *float64
+	if raw.Cost.Valid {
+		v := round2(raw.Cost.Value)
+		costEUR = &v
+	}
+
 	plan := RoutePlan{
 		Origin:                     origin,
 		Destination:                dest,
-		DurationSeconds:            round2(float64(raw.Duration)),
-		DurationMinutes:            round2(float64(raw.Duration) / 60.0),
-		ConsumedKWh:                round2(float64(raw.ConsumedKWh)),
-		ChargeAtDestinationPercent: round2(float64(raw.ChargeAtDestination)),
-		CostEUR:                    round2(float64(raw.Cost)),
+		DurationSeconds:            round2(raw.Duration.Value),
+		DurationMinutes:            round2(raw.Duration.Value / 60.0),
+		ConsumedKWh:                round2(raw.ConsumedKWh.Value),
+		ChargeAtDestinationPercent: round2(raw.ChargeAtDestination.Value),
+		CostEUR:                    costEUR,
 		LegsCount:                  len(raw.Legs),
 		ChargingStops:              make([]ChargingStop, 0),
 	}
@@ -313,7 +342,8 @@ func NormalizeRoutePlan(origin, dest Point, requestedMinDestSOC float64, raw Raw
 	var prevStop *ChargingStop
 	for _, leg := range raw.Legs {
 		for _, ep := range []RawRouteEndpoint{leg.Origin, leg.Destination} {
-			if ep.ChargeInfo.ChargingTime <= 0 && ep.ChargeInfo.ChargePower <= 0 {
+			if (!ep.ChargeInfo.ChargingTime.Valid || ep.ChargeInfo.ChargingTime.Value <= 0) &&
+				(!ep.ChargeInfo.ChargePower.Valid || ep.ChargeInfo.ChargePower.Value <= 0) {
 				continue
 			}
 			stop := makeChargingStop(ep)
@@ -334,29 +364,43 @@ func makeChargingStop(ep RawRouteEndpoint) ChargingStop {
 	if ep.Location.Owner != nil {
 		operator = strings.TrimSpace(ep.Location.Owner.Name)
 	}
+	var coords *Point
+	if ep.Location.Latitude.Valid && ep.Location.Longitude.Valid &&
+		ValidatePoint(ep.Location.Latitude.Value, ep.Location.Longitude.Value) == nil {
+		pt := Point{Lat: ep.Location.Latitude.Value, Lon: ep.Location.Longitude.Value}
+		coords = &pt
+	}
+	var priceEUR *float64
+	if ep.ChargeInfo.Price.Valid {
+		v := round4(ep.ChargeInfo.Price.Value)
+		priceEUR = &v
+	}
+	var estCost *float64
+	if ep.ChargeInfo.ChargeCost.Valid {
+		v := round2(ep.ChargeInfo.ChargeCost.Value)
+		estCost = &v
+	}
 	return ChargingStop{
-		LocationID: strings.TrimSpace(ep.Location.LocationID),
-		Name:       strings.TrimSpace(ep.Location.Name),
-		Address:    strings.TrimSpace(ep.Location.Address),
-		PostalCode: strings.TrimSpace(ep.Location.PostalCode),
-		Operator:   operator,
-		Coordinates: Point{
-			Lat: float64(ep.Location.Latitude),
-			Lon: float64(ep.Location.Longitude),
-		},
-		ChargingTimeSeconds: round2(float64(ep.ChargeInfo.ChargingTime)),
-		ChargingTimeMinutes: round2(float64(ep.ChargeInfo.ChargingTime) / 60.0),
-		ChargePowerKW:       round2(float64(ep.ChargeInfo.ChargePower)),
-		SOCArrivalPercent:   round2(float64(ep.ChargeInfo.ChargeAtArrival)),
-		SOCDeparturePercent: round2(float64(ep.ChargeInfo.ChargeAtDeparture)),
-		PriceEURPerKWh:      round4(float64(ep.ChargeInfo.Price)),
-		EstimatedCostEUR:    round2(float64(ep.ChargeInfo.ChargeCost)),
+		LocationID:          strings.TrimSpace(ep.Location.LocationID),
+		Name:                strings.TrimSpace(ep.Location.Name),
+		Address:             strings.TrimSpace(ep.Location.Address),
+		PostalCode:          strings.TrimSpace(ep.Location.PostalCode),
+		Operator:            operator,
+		Coordinates:         coords,
+		ChargingTimeSeconds: round2(ep.ChargeInfo.ChargingTime.Value),
+		ChargingTimeMinutes: round2(ep.ChargeInfo.ChargingTime.Value / 60.0),
+		ChargePowerKW:       round2(ep.ChargeInfo.ChargePower.Value),
+		SOCArrivalPercent:   round2(ep.ChargeInfo.ChargeAtArrival.Value),
+		SOCDeparturePercent: round2(ep.ChargeInfo.ChargeAtDeparture.Value),
+		PriceEURPerKWh:      priceEUR,
+		EstimatedCostEUR:    estCost,
 	}
 }
 
 func sameAdjacentStop(a, b ChargingStop) bool {
 	samePlace := (a.LocationID != "" && a.LocationID == b.LocationID) ||
 		(a.LocationID == "" && b.LocationID == "" &&
+			a.Coordinates != nil && b.Coordinates != nil &&
 			math.Abs(a.Coordinates.Lat-b.Coordinates.Lat) < 1e-5 &&
 			math.Abs(a.Coordinates.Lon-b.Coordinates.Lon) < 1e-5)
 	if !samePlace {

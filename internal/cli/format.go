@@ -162,20 +162,32 @@ func writeHumanLocation(w io.Writer, loc reve.Location) {
 func writeHumanRoute(w io.Writer, plan reve.RoutePlan) {
 	hours := int(plan.DurationMinutes) / 60
 	mins := int(plan.DurationMinutes) % 60
+	costStr := "n/a"
+	if plan.CostEUR != nil {
+		costStr = fmt.Sprintf("%.2f EUR", *plan.CostEUR)
+	}
 	fmt.Fprintf(w, "EV Route: (%.4f, %.4f) -> (%.4f, %.4f)\n",
 		plan.Origin.Lat, plan.Origin.Lon, plan.Destination.Lat, plan.Destination.Lon)
-	fmt.Fprintf(w, "Duration: %dh %02dm | Consumed: %.2f kWh | Arrival SoC: %.1f%% | Est. cost: %.2f EUR\n",
-		hours, mins, plan.ConsumedKWh, plan.ChargeAtDestinationPercent, plan.CostEUR)
+	fmt.Fprintf(w, "Duration: %dh %02dm | Consumed: %.2f kWh | Arrival SoC: %.1f%% | Est. cost: %s\n",
+		hours, mins, plan.ConsumedKWh, plan.ChargeAtDestinationPercent, costStr)
 	if len(plan.ChargingStops) == 0 {
 		fmt.Fprintln(w, "Charging stops: none required (direct leg feasible)")
 		return
 	}
 	fmt.Fprintf(w, "\nCharging stops (%d):\n", len(plan.ChargingStops))
 	for i, s := range plan.ChargingStops {
+		priceStr := "n/a"
+		if s.PriceEURPerKWh != nil {
+			priceStr = fmt.Sprintf("%.3f EUR/kWh", *s.PriceEURPerKWh)
+		}
+		stopCostStr := "n/a"
+		if s.EstimatedCostEUR != nil {
+			stopCostStr = fmt.Sprintf("%.2f EUR", *s.EstimatedCostEUR)
+		}
 		fmt.Fprintf(w, "  %d. %s (%s)\n", i+1, sanitizeTerminal(s.Name), sanitizeTerminal(s.Operator))
 		fmt.Fprintf(w, "     ID: %s | %s %s\n", sanitizeTerminal(s.LocationID), sanitizeTerminal(s.Address), sanitizeTerminal(s.PostalCode))
-		fmt.Fprintf(w, "     Charge: %.1f%% -> %.1f%% (%.1f min @ %.0f kW, %.3f EUR/kWh, est. %.2f EUR)\n",
-			s.SOCArrivalPercent, s.SOCDeparturePercent, s.ChargingTimeMinutes, s.ChargePowerKW, s.PriceEURPerKWh, s.EstimatedCostEUR)
+		fmt.Fprintf(w, "     Charge: %.1f%% -> %.1f%% (%.1f min @ %.0f kW, %s, est. %s)\n",
+			s.SOCArrivalPercent, s.SOCDeparturePercent, s.ChargingTimeMinutes, s.ChargePowerKW, priceStr, stopCostStr)
 	}
 }
 

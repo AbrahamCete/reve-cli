@@ -184,20 +184,24 @@ func TestNormalizeLocationRegressions(t *testing.T) {
 	})
 }
 
+func nf(v float64) NullableFloat {
+	return NullableFloat{Value: v, Valid: true}
+}
+
 func TestNormalizeRoutePlanRegressions(t *testing.T) {
 	madrid := Point{Lat: 40.4168, Lon: -3.7038}
 	valencia := Point{Lat: 39.4699, Lon: -0.3763}
 
 	t.Run("H1 empty route and infeasible negative SoC return NoRouteError", func(t *testing.T) {
-		_, err := NormalizeRoutePlan(madrid, valencia, 10, RawRouteResponse{Duration: 0, Legs: nil})
+		_, err := NormalizeRoutePlan(madrid, valencia, 10, RawRouteResponse{Duration: nf(0), Legs: nil})
 		var nre *NoRouteError
 		if !errors.As(err, &nre) {
 			t.Fatalf("expected *NoRouteError for 0 legs, got %T (%v)", err, err)
 		}
 
 		_, err = NormalizeRoutePlan(madrid, valencia, 10, RawRouteResponse{
-			Duration:            12000,
-			ChargeAtDestination: -19.656,
+			Duration:            nf(12000),
+			ChargeAtDestination: nf(-19.656),
 			Legs:                []RawRouteLeg{{}},
 		})
 		if !errors.As(err, &nre) {
@@ -208,21 +212,21 @@ func TestNormalizeRoutePlanRegressions(t *testing.T) {
 	t.Run("M2 repeated visits A -> B -> A and ID-less stops preserved", func(t *testing.T) {
 		stopA1 := RawRouteEndpoint{
 			Location:   RawRouteLocation{LocationID: "A", Name: "Stop A"},
-			ChargeInfo: RawRouteChargeInfo{ChargingTime: 200, ChargePower: 100, ChargeAtArrival: 30, ChargeAtDeparture: 60, ChargeCost: 2},
+			ChargeInfo: RawRouteChargeInfo{ChargingTime: nf(200), ChargePower: nf(100), ChargeAtArrival: nf(30), ChargeAtDeparture: nf(60), ChargeCost: nf(2)},
 		}
 		stopB := RawRouteEndpoint{
-			Location:   RawRouteLocation{LocationID: "", Name: "Nameless Fast", Latitude: 40.0, Longitude: -2.0},
-			ChargeInfo: RawRouteChargeInfo{ChargingTime: 300, ChargePower: 150, ChargeAtArrival: 20, ChargeAtDeparture: 70, ChargeCost: 3},
+			Location:   RawRouteLocation{LocationID: "", Name: "Nameless Fast", Latitude: nf(40.0), Longitude: nf(-2.0)},
+			ChargeInfo: RawRouteChargeInfo{ChargingTime: nf(300), ChargePower: nf(150), ChargeAtArrival: nf(20), ChargeAtDeparture: nf(70), ChargeCost: nf(3)},
 		}
 		stopA2 := RawRouteEndpoint{
 			Location:   RawRouteLocation{LocationID: "A", Name: "Stop A"},
-			ChargeInfo: RawRouteChargeInfo{ChargingTime: 400, ChargePower: 100, ChargeAtArrival: 25, ChargeAtDeparture: 80, ChargeCost: 4},
+			ChargeInfo: RawRouteChargeInfo{ChargingTime: nf(400), ChargePower: nf(100), ChargeAtArrival: nf(25), ChargeAtDeparture: nf(80), ChargeCost: nf(4)},
 		}
 
 		plan, err := NormalizeRoutePlan(madrid, valencia, 10, RawRouteResponse{
-			Duration:            20000,
-			ChargeAtDestination: 15,
-			Cost:                9,
+			Duration:            nf(20000),
+			ChargeAtDestination: nf(15),
+			Cost:                nf(9),
 			Legs: []RawRouteLeg{
 				{Origin: RawRouteEndpoint{}, Destination: stopA1},
 				{Origin: stopA1, Destination: stopB},
@@ -240,6 +244,58 @@ func TestNormalizeRoutePlanRegressions(t *testing.T) {
 			plan.ChargingStops[1].ChargingTimeSeconds != 300 ||
 			plan.ChargingStops[2].ChargingTimeSeconds != 400 {
 			t.Fatalf("unexpected stops: %+v", plan.ChargingStops)
+		}
+	})
+
+	t.Run("null cost and null stop coordinates stay nil instead of 0 or (0,0)", func(t *testing.T) {
+		var raw RawRouteResponse
+		payload := `{
+			"duration": 18000,
+			"charge_at_destination": 20,
+			"consumed_kwh": 45,
+			"cost": null,
+			"legs": [{
+				"origin": {"location": {"location_id": "O"}, "charge_info": {}},
+				"destination": {
+					"location": {"location_id": "S1", "name": "Stop No Coords", "latitude": null, "longitude": null},
+					"charge_info": {"charging_time": 600, "charge_power": 50, "charge_at_arrival": 15, "charge_at_departure": 75, "price": null, "charge_cost": null}
+				}
+			}]
+		}`
+		if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		plan, err := NormalizeRoutePlan(madrid, valencia, 10, raw)
+		if err != nil {
+			t.Fatalf("NormalizeRoutePlan failed: %v", err)
+		}
+		if plan.CostEUR != nil {
+			t.Fatalf("null route cost must stay nil, got %v", *plan.CostEUR)
+		}
+		if len(plan.ChargingStops) != 1 {
+			t.Fatalf("expected 1 charging stop, got %d", len(plan.ChargingStops))
+		}
+		stop := plan.ChargingStops[0]
+		if stop.Coordinates != nil || stop.PriceEURPerKWh != nil || stop.EstimatedCostEUR != nil {
+			t.Fatalf("null stop coordinates/price/cost must stay nil, got %+v", stop)
+		}
+	})
+
+	t.Run("NormalizeStats fails when any expected metric title is missing", func(t *testing.T) {
+		partial := []RawStatItem{
+			{Title: "Operadores", Count: 100, CountOCPI: 80},
+			{Title: "Emplazamientos", Count: 2000, CountOCPI: 1500},
+			{Title: "Conectores", Count: 9000, CountOCPI: 7000},
+		}
+		if _, err := NormalizeStats(partial); err == nil {
+			t.Fatalf("expected error when 'Puntos de recarga' is missing")
+		}
+	})
+
+	t.Run("FlexFloat rejects explicit null instead of fabricating zero", func(t *testing.T) {
+		var f FlexFloat
+		if err := json.Unmarshal([]byte(`null`), &f); err == nil {
+			t.Fatalf("FlexFloat must reject null")
 		}
 	})
 }

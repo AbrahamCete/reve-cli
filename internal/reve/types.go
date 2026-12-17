@@ -9,16 +9,15 @@ import (
 	"strings"
 )
 
-// FlexFloat unmarshals a JSON number, numeric string, or null into float64.
-// Use *FlexFloat on struct fields when distinguishing null/omitted from 0 matters.
+// FlexFloat unmarshals a required JSON number or numeric string into float64.
+// Null values are rejected; use NullableFloat when null/omitted values are valid upstream.
 type FlexFloat float64
 
 // UnmarshalJSON implements json.Unmarshaler for FlexFloat.
 func (f *FlexFloat) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*f = 0
-		return nil
+		return fmt.Errorf("unexpected null numeric value")
 	}
 	if trimmed[0] == '"' {
 		var s string
@@ -237,7 +236,7 @@ type RawConnector struct {
 	ID               string             `json:"id"`
 	Standard         string             `json:"standard"`
 	Format           string             `json:"format"`
-	MaxElectricPower FlexFloat          `json:"max_electric_power"`
+	MaxElectricPower NullableFloat      `json:"max_electric_power"`
 	Tariffs          []RawTariffWrapper `json:"tariffs"`
 }
 
@@ -388,25 +387,25 @@ type RouteRequest struct {
 
 // RawRouteChargeInfo mirrors charge_info in route_planner legs.
 type RawRouteChargeInfo struct {
-	ChargingTime      FlexFloat `json:"charging_time"`
-	ChargePower       FlexFloat `json:"charge_power"`
-	ChargeAtArrival   FlexFloat `json:"charge_at_arrival"`
-	ChargeAtDeparture FlexFloat `json:"charge_at_departure"`
-	Price             FlexFloat `json:"price"`
-	ChargeCost        FlexFloat `json:"charge_cost"`
+	ChargingTime      NullableFloat `json:"charging_time"`
+	ChargePower       NullableFloat `json:"charge_power"`
+	ChargeAtArrival   NullableFloat `json:"charge_at_arrival"`
+	ChargeAtDeparture NullableFloat `json:"charge_at_departure"`
+	Price             NullableFloat `json:"price"`
+	ChargeCost        NullableFloat `json:"charge_cost"`
 }
 
 // RawRouteLocation mirrors location in route_planner legs.
 type RawRouteLocation struct {
-	LocationID     string    `json:"location_id"`
-	Name           string    `json:"name"`
-	Address        string    `json:"address"`
-	PostalCode     string    `json:"postal_code"`
-	State          string    `json:"state"`
-	Latitude       FlexFloat `json:"latitude"`
-	Longitude      FlexFloat `json:"longitude"`
-	DistanceToStop FlexFloat `json:"distance_to_stop"`
-	Owner          *RawOwner `json:"owner,omitempty"`
+	LocationID     string        `json:"location_id"`
+	Name           string        `json:"name"`
+	Address        string        `json:"address"`
+	PostalCode     string        `json:"postal_code"`
+	State          string        `json:"state"`
+	Latitude       NullableFloat `json:"latitude"`
+	Longitude      NullableFloat `json:"longitude"`
+	DistanceToStop NullableFloat `json:"distance_to_stop"`
+	Owner          *RawOwner     `json:"owner,omitempty"`
 }
 
 // RawRouteEndpoint mirrors origin/destination of one route leg.
@@ -419,35 +418,35 @@ type RawRouteEndpoint struct {
 type RawRouteLeg struct {
 	Origin      RawRouteEndpoint `json:"origin"`
 	Destination RawRouteEndpoint `json:"destination"`
-	Distance    FlexFloat        `json:"distance,omitempty"`
-	Duration    FlexFloat        `json:"duration,omitempty"`
+	Distance    NullableFloat    `json:"distance,omitempty"`
+	Duration    NullableFloat    `json:"duration,omitempty"`
 }
 
 // RawRouteResponse mirrors POST /route_planner response.
 type RawRouteResponse struct {
 	Legs                []RawRouteLeg `json:"legs"`
-	Duration            FlexFloat     `json:"duration"`
-	ChargeAtDestination FlexFloat     `json:"charge_at_destination"`
-	Consumption         FlexFloat     `json:"consumption"`
-	ConsumedKWh         FlexFloat     `json:"consumed_kwh"`
-	Cost                FlexFloat     `json:"cost"`
+	Duration            NullableFloat `json:"duration"`
+	ChargeAtDestination NullableFloat `json:"charge_at_destination"`
+	Consumption         NullableFloat `json:"consumption"`
+	ConsumedKWh         NullableFloat `json:"consumed_kwh"`
+	Cost                NullableFloat `json:"cost"`
 }
 
 // ChargingStop is a normalized intermediate charging stop in a route plan.
 type ChargingStop struct {
-	LocationID          string  `json:"location_id,omitempty"`
-	Name                string  `json:"name,omitempty"`
-	Address             string  `json:"address,omitempty"`
-	PostalCode          string  `json:"postal_code,omitempty"`
-	Operator            string  `json:"operator,omitempty"`
-	Coordinates         Point   `json:"coordinates"`
-	ChargingTimeSeconds float64 `json:"charging_time_seconds"`
-	ChargingTimeMinutes float64 `json:"charging_time_minutes"`
-	ChargePowerKW       float64 `json:"charge_power_kw"`
-	SOCArrivalPercent   float64 `json:"soc_arrival_percent"`
-	SOCDeparturePercent float64 `json:"soc_departure_percent"`
-	PriceEURPerKWh      float64 `json:"price_eur_kwh"`
-	EstimatedCostEUR    float64 `json:"estimated_cost_eur"`
+	LocationID          string   `json:"location_id,omitempty"`
+	Name                string   `json:"name,omitempty"`
+	Address             string   `json:"address,omitempty"`
+	PostalCode          string   `json:"postal_code,omitempty"`
+	Operator            string   `json:"operator,omitempty"`
+	Coordinates         *Point   `json:"coordinates,omitempty"`
+	ChargingTimeSeconds float64  `json:"charging_time_seconds"`
+	ChargingTimeMinutes float64  `json:"charging_time_minutes"`
+	ChargePowerKW       float64  `json:"charge_power_kw"`
+	SOCArrivalPercent   float64  `json:"soc_arrival_percent"`
+	SOCDeparturePercent float64  `json:"soc_departure_percent"`
+	PriceEURPerKWh      *float64 `json:"price_eur_kwh,omitempty"`
+	EstimatedCostEUR    *float64 `json:"estimated_cost_eur,omitempty"`
 }
 
 // RoutePlan is the normalized EV route planning result.
@@ -458,7 +457,7 @@ type RoutePlan struct {
 	DurationMinutes            float64        `json:"duration_minutes"`
 	ConsumedKWh                float64        `json:"consumed_kwh"`
 	ChargeAtDestinationPercent float64        `json:"charge_at_destination_percent"`
-	CostEUR                    float64        `json:"cost_eur"`
+	CostEUR                    *float64       `json:"cost_eur,omitempty"`
 	LegsCount                  int            `json:"legs_count"`
 	ChargingStops              []ChargingStop `json:"charging_stops"`
 }

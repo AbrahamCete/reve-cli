@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ type AppConfig struct {
 // App is the command-line dispatcher for reve-cli.
 type App struct {
 	client    *reve.Client
+	configErr error
 	stdin     io.Reader
 	stdout    io.Writer
 	stderr    io.Writer
@@ -48,10 +50,15 @@ type App struct {
 // NewApp constructs an App with safe defaults (strictly keyless public REVE API).
 func NewApp(cfg AppConfig) *App {
 	client := cfg.Client
+	var configErr error
 	if client == nil {
 		var opts []reve.ClientOption
 		if base := strings.TrimSpace(os.Getenv("REVE_BASE_URL")); base != "" {
-			opts = append(opts, reve.WithBaseURL(base))
+			if err := validateLoopbackBaseURL(base); err != nil {
+				configErr = err
+			} else {
+				opts = append(opts, reve.WithBaseURL(base))
+			}
 		}
 		client = reve.NewClient(opts...)
 	}
@@ -73,12 +80,27 @@ func NewApp(cfg AppConfig) *App {
 	}
 	return &App{
 		client:    client,
+		configErr: configErr,
 		stdin:     stdin,
 		stdout:    stdout,
 		stderr:    stderr,
 		version:   version,
 		mcpRunner: cfg.MCPRunner,
 	}
+}
+
+// validateLoopbackBaseURL restricts REVE_BASE_URL to localhost/loopback hosts
+// for local mock testing so coordinates cannot be silently sent to arbitrary hosts.
+func validateLoopbackBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("REVE_BASE_URL must be a valid http(s) loopback URL (localhost, 127.0.0.1, or ::1)")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return fmt.Errorf("REVE_BASE_URL only allows loopback hosts (localhost, 127.0.0.1, ::1), got %q", u.Hostname())
+	}
+	return nil
 }
 
 // Run dispatches subcommands and returns one of the stable Exit* codes.
@@ -94,22 +116,30 @@ func (a *App) Run(args []string) int {
 		return ExitOK
 	case "version", "-v", "--version":
 		return a.runVersion(args[1:])
-	case "stats":
-		return a.runStats(args[1:])
-	case "near":
-		return a.runNear(args[1:])
-	case "box":
-		return a.runBox(args[1:])
-	case "show":
-		return a.runShow(args[1:])
-	case "route":
-		return a.runRoute(args[1:])
-	case "cpos":
-		return a.runCPOs(args[1:])
-	case "catalog":
-		return a.runCatalog(args[1:])
-	case "mcp":
-		return a.runMCP(args[1:])
+	case "stats", "near", "box", "show", "route", "cpos", "catalog", "mcp":
+		if a.configErr != nil {
+			a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: a.configErr.Error()})
+			return ExitUsage
+		}
+		switch args[0] {
+		case "stats":
+			return a.runStats(args[1:])
+		case "near":
+			return a.runNear(args[1:])
+		case "box":
+			return a.runBox(args[1:])
+		case "show":
+			return a.runShow(args[1:])
+		case "route":
+			return a.runRoute(args[1:])
+		case "cpos":
+			return a.runCPOs(args[1:])
+		case "catalog":
+			return a.runCatalog(args[1:])
+		case "mcp":
+			return a.runMCP(args[1:])
+		}
+		return ExitError
 	default:
 		a.writeError(false, ErrorDetail{
 			Code:    "invalid_usage",
