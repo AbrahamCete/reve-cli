@@ -8,7 +8,9 @@ import (
 	"io"
 	"math"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AbrahamCete/reve-cli/internal/reve"
 )
@@ -43,16 +45,13 @@ type App struct {
 	mcpRunner MCPRunner
 }
 
-// NewApp constructs an App with safe defaults.
+// NewApp constructs an App with safe defaults (strictly keyless public REVE API).
 func NewApp(cfg AppConfig) *App {
 	client := cfg.Client
 	if client == nil {
 		var opts []reve.ClientOption
 		if base := strings.TrimSpace(os.Getenv("REVE_BASE_URL")); base != "" {
 			opts = append(opts, reve.WithBaseURL(base))
-		}
-		if key := strings.TrimSpace(os.Getenv("REVE_API_KEY")); key != "" {
-			opts = append(opts, reve.WithAPIKey(key))
 		}
 		client = reve.NewClient(opts...)
 	}
@@ -120,11 +119,24 @@ func (a *App) Run(args []string) int {
 	}
 }
 
+func (a *App) validateTimeout(d time.Duration, human bool) bool {
+	if d <= 0 {
+		a.writeError(human, ErrorDetail{Code: "invalid_usage", Message: "--timeout must be greater than 0"})
+		return false
+	}
+	return true
+}
+
 func (a *App) runVersion(args []string) int {
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	human := fs.Bool("human", false, "human-readable output")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"human": true})); err != nil {
+	ordered, err := reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(a.stdout, "Usage: reve version [--human]")
 			return ExitOK
@@ -132,15 +144,15 @@ func (a *App) runVersion(args []string) int {
 		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
 		return ExitUsage
 	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("unexpected arguments: %v", fs.Args())})
+		return ExitUsage
+	}
 	if *human {
 		fmt.Fprintf(a.stdout, "reve %s (%s %s)\n", a.version.Version, a.version.Commit, a.version.Date)
 		return ExitOK
 	}
-	if err := writeJSON(a.stdout, a.version); err != nil {
-		a.writeError(false, ErrorDetail{Code: "io_error", Message: err.Error()})
-		return ExitError
-	}
-	return ExitOK
+	return a.emitJSON(a.version)
 }
 
 func (a *App) runStats(args []string) int {
@@ -148,7 +160,12 @@ func (a *App) runStats(args []string) int {
 	fs.SetOutput(io.Discard)
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})); err != nil {
+	ordered, err := reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(a.stdout, "Usage: reve stats [--human] [--timeout 20s]")
 			return ExitOK
@@ -156,6 +173,14 @@ func (a *App) runStats(args []string) int {
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
 		return ExitUsage
 	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("stats takes no positional arguments (got %v; use --human=false for boolean values)", fs.Args())})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
+		return ExitUsage
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
@@ -177,21 +202,26 @@ func (a *App) runNear(args []string) int {
 	lat := fs.Float64("lat", math.NaN(), "center latitude")
 	lon := fs.Float64("lon", math.NaN(), "center longitude")
 	at := fs.String("at", "", "center coordinates as 'lat,lon'")
-	city := fs.String("city", "", "Spanish city center shortcut (e.g. madrid, barcelona, valencia)")
+	city := fs.String("city", "", "Spanish city center shortcut")
 	radius := fs.Float64("radius", 3000, "search radius in meters")
-	connector := fs.String("connector", "", "comma-separated connector codes or aliases (ccs, type2, chademo)")
+	connector := fs.String("connector", "", "comma-separated connector codes or aliases")
 	minPower := fs.Float64("min-power", 0, "minimum power in kW")
 	maxPower := fs.Float64("max-power", 0, "maximum power in kW")
-	facility := fs.String("facility", "", "comma-separated facility codes (e.g. CAFE,PARKING_LOT)")
+	facility := fs.String("facility", "", "comma-separated facility codes")
 	payment := fs.String("payment", "", "comma-separated payment method codes")
-	available := fs.Bool("available", false, "keep only locations with at least one AVAILABLE EVSE")
+	available := fs.Bool("available", false, "keep only locations with a matching AVAILABLE EVSE")
 	page := fs.Int("page", 1, "page number")
 	limit := fs.Int("limit", 20, "results per page (max 100)")
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
 
 	boolFlags := map[string]bool{"available": true, "human": true, "h": true, "help": true}
-	if err := fs.Parse(reorderFlags(args, boolFlags)); err != nil {
+	ordered, err := reorderFlags(args, boolFlags)
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printNearHelp()
 			return ExitOK
@@ -199,19 +229,47 @@ func (a *App) runNear(args []string) int {
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
 		return ExitUsage
 	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("near takes no positional arguments (got %v; use --available=false for boolean values)", fs.Args())})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
+		return ExitUsage
+	}
+
+	hasLatLon := !math.IsNaN(*lat) || !math.IsNaN(*lon)
+	selectors := 0
+	if *at != "" {
+		selectors++
+	}
+	if *city != "" {
+		selectors++
+	}
+	if hasLatLon {
+		selectors++
+	}
+	if selectors == 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: "provide exactly one of --lat/--lon, --at 'lat,lon', or --city <name>"})
+		return ExitUsage
+	}
+	if selectors > 1 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: "choose only one center selector: --lat/--lon, --at, or --city"})
+		return ExitUsage
+	}
 
 	var center reve.Point
-	var err error
 	switch {
 	case *at != "":
 		center, err = reve.ParseCoord(*at)
 	case *city != "":
 		center, err = ResolvePoint(*city)
-	case !math.IsNaN(*lat) && !math.IsNaN(*lon):
-		center = reve.Point{Lat: *lat, Lon: *lon}
-		err = reve.ValidatePoint(center.Lat, center.Lon)
 	default:
-		err = &reve.ValidationError{Field: "location", Message: "provide --lat/--lon, --at 'lat,lon', or --city <name>"}
+		if math.IsNaN(*lat) || math.IsNaN(*lon) {
+			err = &reve.ValidationError{Field: "coordinates", Message: "both --lat and --lon must be provided together"}
+		} else {
+			center = reve.Point{Lat: *lat, Lon: *lon}
+			err = reve.ValidatePoint(center.Lat, center.Lon)
+		}
 	}
 	if err != nil {
 		return a.handleError(*human, err)
@@ -254,19 +312,31 @@ func (a *App) runBox(args []string) int {
 	maxPower := fs.Float64("max-power", 0, "maximum power in kW")
 	facility := fs.String("facility", "", "comma-separated facility codes")
 	payment := fs.String("payment", "", "comma-separated payment method codes")
-	available := fs.Bool("available", false, "keep only locations with at least one AVAILABLE EVSE")
+	available := fs.Bool("available", false, "keep only locations with a matching AVAILABLE EVSE")
 	page := fs.Int("page", 1, "page number")
 	limit := fs.Int("limit", 20, "results per page (max 100)")
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
 
 	boolFlags := map[string]bool{"available": true, "human": true, "h": true, "help": true}
-	if err := fs.Parse(reorderFlags(args, boolFlags)); err != nil {
+	ordered, err := reorderFlags(args, boolFlags)
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(a.stdout, "Usage: reve box --ne <lat,lon> --sw <lat,lon> [--connector ccs] [--min-power 50] [--available] [--limit 20] [--human]")
+			fmt.Fprintln(a.stdout, "Usage: reve box --ne <lat,lon> --sw <lat,lon> [--connector ccs] [--min-power 50] [--max-power 0] [--available] [--page 1] [--limit 20] [--timeout 20s] [--human]")
 			return ExitOK
 		}
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("box takes no positional arguments (got %v)", fs.Args())})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
 		return ExitUsage
 	}
 
@@ -316,7 +386,12 @@ func (a *App) runShow(args []string) int {
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
 
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})); err != nil {
+	ordered, err := reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(a.stdout, "Usage: reve show <location-id> [--human] [--timeout 20s]")
 			return ExitOK
@@ -324,8 +399,11 @@ func (a *App) runShow(args []string) int {
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
 		return ExitUsage
 	}
+	if !a.validateTimeout(*timeout, *human) {
+		return ExitUsage
+	}
 	if fs.NArg() != 1 {
-		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: "show requires exactly one location UUID"})
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: "show requires exactly one location identifier"})
 		return ExitUsage
 	}
 
@@ -363,12 +441,24 @@ func (a *App) runRoute(args []string) int {
 	timeout := fs.Duration("timeout", reve.DefaultRouteTimeout, "HTTP timeout")
 
 	boolFlags := map[string]bool{"human": true, "h": true, "help": true}
-	if err := fs.Parse(reorderFlags(args, boolFlags)); err != nil {
+	ordered, err := reorderFlags(args, boolFlags)
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printRouteHelp()
 			return ExitOK
 		}
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("route takes no positional arguments (got %v)", fs.Args())})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
 		return ExitUsage
 	}
 
@@ -388,17 +478,19 @@ func (a *App) runRoute(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
+	// Always pass explicit pointers from CLI (CLI flags carry real defaults,
+	// so explicit 0 or negative values are preserved and validated strictly).
 	plan, err := a.client.PlanRoute(ctx, reve.RouteRequest{
 		Origin:             origin,
 		Destination:        dest,
-		BatteryCapacityKWh: *battery,
-		MaxPowerKW:         *maxPower,
-		ConsumptionKWh100:  *consumption,
-		SOCOrigin:          *socOrigin,
-		SOCDestination:     *socDest,
-		SOCMin:             *socMin,
-		SOCMax:             *socMax,
-		StopRadiusMeters:   *stopRadius,
+		BatteryCapacityKWh: reve.Float64Ptr(*battery),
+		MaxPowerKW:         reve.Float64Ptr(*maxPower),
+		ConsumptionKWh100:  reve.Float64Ptr(*consumption),
+		SOCOrigin:          reve.Float64Ptr(*socOrigin),
+		SOCDestination:     reve.Float64Ptr(*socDest),
+		SOCMin:             reve.Float64Ptr(*socMin),
+		SOCMax:             reve.Float64Ptr(*socMax),
+		StopRadiusMeters:   reve.Float64Ptr(*stopRadius),
 		ConnectorTypes:     splitCSV(*connector),
 		PowerMinKW:         *minPower,
 	})
@@ -420,12 +512,24 @@ func (a *App) runCPOs(args []string) int {
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
 
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})); err != nil {
+	ordered, err := reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(a.stdout, "Usage: reve cpos [--page 1] [--limit 20] [--human]")
+			fmt.Fprintln(a.stdout, "Usage: reve cpos [--page 1] [--limit 20] [--timeout 20s] [--human]")
 			return ExitOK
 		}
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("cpos takes no positional arguments (got %v)", fs.Args())})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
 		return ExitUsage
 	}
 
@@ -449,12 +553,20 @@ func (a *App) runCatalog(args []string) int {
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", reve.DefaultTimeout, "HTTP timeout")
 
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})); err != nil {
+	ordered, err := reorderFlags(args, map[string]bool{"human": true, "h": true, "help": true})
+	if err != nil {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if err := fs.Parse(ordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(a.stdout, "Usage: reve catalog <connectors|facilities|payments|route-defaults> [--human]")
+			fmt.Fprintln(a.stdout, "Usage: reve catalog <connectors|facilities|payments|route-defaults> [--timeout 20s] [--human]")
 			return ExitOK
 		}
 		a.writeError(*human, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if !a.validateTimeout(*timeout, *human) {
 		return ExitUsage
 	}
 	if fs.NArg() != 1 {
@@ -501,6 +613,10 @@ func (a *App) runCatalog(args []string) int {
 		if err != nil {
 			return a.handleError(*human, err)
 		}
+		if *human {
+			writeHumanRouteDefaults(a.stdout, defs)
+			return ExitOK
+		}
 		return a.emitJSON(defs)
 	default:
 		a.writeError(*human, ErrorDetail{
@@ -520,6 +636,10 @@ func (a *App) runMCP(args []string) int {
 			return ExitOK
 		}
 		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: err.Error()})
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		a.writeError(false, ErrorDetail{Code: "invalid_usage", Message: fmt.Sprintf("mcp takes no positional arguments (got %v)", fs.Args())})
 		return ExitUsage
 	}
 	if a.mcpRunner == nil {
@@ -543,12 +663,16 @@ func (a *App) emitJSON(v any) int {
 
 func (a *App) handleError(human bool, err error) int {
 	var nf *reve.NotFoundError
+	var nre *reve.NoRouteError
 	var ve *reve.ValidationError
 	var ue *reve.UpstreamError
 
 	switch {
 	case errors.As(err, &nf):
 		a.writeError(human, ErrorDetail{Code: "not_found", Message: nf.Error(), HTTPStatus: 404})
+		return ExitNotFound
+	case errors.As(err, &nre):
+		a.writeError(human, ErrorDetail{Code: "no_route", Message: nre.Error()})
 		return ExitNotFound
 	case errors.As(err, &ve):
 		a.writeError(human, ErrorDetail{Code: "invalid_usage", Message: ve.Error()})
@@ -564,7 +688,7 @@ func (a *App) handleError(human bool, err error) int {
 
 func (a *App) writeError(human bool, detail ErrorDetail) {
 	if human {
-		fmt.Fprintf(a.stderr, "error [%s]: %s\n", detail.Code, detail.Message)
+		fmt.Fprintf(a.stderr, "error [%s]: %s\n", sanitizeTerminal(detail.Code), sanitizeTerminal(detail.Message))
 		return
 	}
 	_ = writeJSON(a.stderr, ErrorEnvelope{Error: detail})
@@ -584,28 +708,56 @@ func splitCSV(s string) []string {
 	return out
 }
 
-func reorderFlags(args []string, boolFlags map[string]bool) []string {
+func looksLikeNegativeNumber(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	_, err := strconv.ParseFloat(s, 64)
+	return err == nil
+}
+
+// reorderFlags moves flags ahead of positional arguments while:
+//   - consuming `--` cleanly so `show ID --` does not keep `--` as a positional;
+//   - rejecting missing option values (e.g. `--connector --available`) while still
+//     allowing negative numbers like `--lon -3.7038`.
+func reorderFlags(args []string, boolFlags map[string]bool) ([]string, error) {
 	var flags, positionals []string
+	hasTerminator := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			positionals = append(positionals, args[i:]...)
+			hasTerminator = true
+			positionals = append(positionals, args[i+1:]...)
 			break
 		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
+		if strings.HasPrefix(arg, "-") && arg != "-" && !looksLikeNegativeNumber(arg) {
 			flags = append(flags, arg)
 			if !strings.Contains(arg, "=") {
 				name := strings.TrimLeft(arg, "-")
-				if !boolFlags[name] && i+1 < len(args) {
+				if !boolFlags[name] {
+					if i+1 >= len(args) {
+						return nil, fmt.Errorf("flag %s requires a value", arg)
+					}
+					next := args[i+1]
+					if strings.HasPrefix(next, "-") && next != "-" && !looksLikeNegativeNumber(next) {
+						return nil, fmt.Errorf("flag %s requires a value (got flag %s)", arg, next)
+					}
 					i++
-					flags = append(flags, args[i])
+					flags = append(flags, next)
 				}
 			}
 			continue
 		}
 		positionals = append(positionals, arg)
 	}
-	return append(flags, positionals...)
+	out := append([]string{}, flags...)
+	if hasTerminator || len(positionals) > 0 {
+		if hasTerminator {
+			out = append(out, "--")
+		}
+		out = append(out, positionals...)
+	}
+	return out, nil
 }
 
 func (a *App) printRootHelp() {
@@ -616,7 +768,7 @@ Usage:
 
 Commands:
   stats                 National EV network counts (operators, locations, chargers, connectors)
-  near                  Find EV chargers near coordinates or a Spanish city (sorted by distance)
+  near                  Find EV chargers near coordinates or a Spanish city (sorted within page)
   box                   Find EV chargers within an explicit lat/lon bounding box
   show <location-id>    Show full EVSE, connector, tariff, and opening-hours detail
   route                 Plan an EV trip across Spain with charging stops, times, and cost
@@ -630,8 +782,9 @@ Exit codes:
   0  Success
   1  Network, upstream HTTP, or runtime error
   2  Invalid flags, missing arguments, or invalid coordinates
-  3  Location not found (HTTP 404)
+  3  Location not found (HTTP 404) or no feasible EV route
 
+Note: Boolean flags use Go syntax (--flag or --flag=false).
 Run 'reve <command> --help' for command-specific flags.
 `)
 }
@@ -640,19 +793,21 @@ func (a *App) printNearHelp() {
 	fmt.Fprint(a.stdout, `Usage: reve near [flags]
 
 Find EV charging stations near coordinates or a major Spanish city.
+Note: REVE paginates upstream before client-side distance sorting and --available filtering.
 
 Flags:
   --lat <float> --lon <float>  Center coordinates
   --at <lat,lon>               Center coordinates as a single pair
   --city <name>                Major Spanish city center (madrid, barcelona, valencia, sevilla, bilbao...)
-  --radius <meters>            Search radius in meters (default: 3000)
+  --radius <meters>            Search radius in meters, 1-200000 (default: 3000)
   --connector <csv>            Connector codes or aliases (ccs, type2, chademo, schuko)
   --min-power <kW>             Minimum connector power in kW
   --max-power <kW>             Maximum connector power in kW
   --facility <csv>             Facility codes (e.g. CAFE,PARKING_LOT)
   --payment <csv>              Payment method codes (e.g. RFID_READER)
-  --available                  Only show locations with at least one AVAILABLE EVSE
-  --page <n> --limit <n>       Pagination (default: page 1, limit 20, max 100)
+  --available                  Only keep stations with an AVAILABLE EVSE matching connector/power filters
+  --page <n> --limit <n>       Upstream pagination (default: page 1, limit 20, max 100)
+  --timeout <duration>         HTTP timeout (default: 20s)
   --human                      Human-readable output instead of JSON
 `)
 }
@@ -675,6 +830,7 @@ Flags:
   --stop-radius <meters>  Search radius along route (default: 1000)
   --connector <csv>       Connector filter (e.g. ccs)
   --min-power <kW>        Minimum charger power in kW
+  --timeout <duration>    HTTP timeout (default: 45s)
   --human                 Human-readable output instead of JSON
 `)
 }

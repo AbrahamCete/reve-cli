@@ -10,6 +10,7 @@ import (
 )
 
 // FlexFloat unmarshals a JSON number, numeric string, or null into float64.
+// Use *FlexFloat on struct fields when distinguishing null/omitted from 0 matters.
 type FlexFloat float64
 
 // UnmarshalJSON implements json.Unmarshaler for FlexFloat.
@@ -26,8 +27,7 @@ func (f *FlexFloat) UnmarshalJSON(data []byte) error {
 		}
 		s = strings.TrimSpace(s)
 		if s == "" {
-			*f = 0
-			return nil
+			return fmt.Errorf("empty numeric string")
 		}
 		v, err := strconv.ParseFloat(s, 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
@@ -40,8 +40,61 @@ func (f *FlexFloat) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(trimmed, &v); err != nil {
 		return err
 	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("non-finite number")
+	}
 	*f = FlexFloat(v)
 	return nil
+}
+
+// NullableFloat distinguishes missing/null/empty-string from explicit 0.
+type NullableFloat struct {
+	Value float64
+	Valid bool
+}
+
+// UnmarshalJSON implements json.Unmarshaler for NullableFloat.
+func (n *NullableFloat) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		n.Value = 0
+		n.Valid = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			n.Value = 0
+			n.Valid = false
+			return nil
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("invalid numeric string %q", s)
+		}
+		n.Value = v
+		n.Valid = true
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("non-finite number")
+	}
+	n.Value = v
+	n.Valid = true
+	return nil
+}
+
+// Float64Ptr returns a pointer to v (helper for optional numeric request fields).
+func Float64Ptr(v float64) *float64 {
+	return &v
 }
 
 // Point is a WGS84 geographic coordinate pair.
@@ -130,26 +183,41 @@ type RawOwner struct {
 
 // RawCoordinates mirrors location.coordinates in REVE responses.
 type RawCoordinates struct {
-	Latitude  FlexFloat `json:"latitude"`
-	Longitude FlexFloat `json:"longitude"`
+	Latitude  NullableFloat `json:"latitude"`
+	Longitude NullableFloat `json:"longitude"`
 }
 
 // RawOpeningTimes mirrors location.opening_times.
 type RawOpeningTimes struct {
-	TwentyFourSeven bool `json:"twentyfourseven"`
+	TwentyFourSeven *bool `json:"twentyfourseven"`
 }
 
 // RawPriceComponent mirrors one OCPI price component inside a tariff element.
 type RawPriceComponent struct {
-	Type     string    `json:"type"`
-	Price    FlexFloat `json:"price"`
-	VAT      FlexFloat `json:"vat"`
-	StepSize FlexFloat `json:"step_size"`
+	Type     string        `json:"type"`
+	Price    NullableFloat `json:"price"`
+	VAT      NullableFloat `json:"vat"`
+	StepSize NullableFloat `json:"step_size"`
+}
+
+// RawTariffRestrictions captures OCPI restriction cues on a tariff element.
+type RawTariffRestrictions struct {
+	StartTime   string   `json:"start_time,omitempty"`
+	EndTime     string   `json:"end_time,omitempty"`
+	StartDate   string   `json:"start_date,omitempty"`
+	EndDate     string   `json:"end_date,omitempty"`
+	DayOfWeek   []string `json:"day_of_week,omitempty"`
+	MinKWh      *float64 `json:"min_kwh,omitempty"`
+	MaxKWh      *float64 `json:"max_kwh,omitempty"`
+	MinPower    *float64 `json:"min_power,omitempty"`
+	MaxPower    *float64 `json:"max_power,omitempty"`
+	Reservation string   `json:"reservation,omitempty"`
 }
 
 // RawTariffElement mirrors one element inside a tariff.
 type RawTariffElement struct {
-	PriceComponents []RawPriceComponent `json:"price_components"`
+	PriceComponents []RawPriceComponent    `json:"price_components"`
+	Restrictions    *RawTariffRestrictions `json:"restrictions,omitempty"`
 }
 
 // RawTariff mirrors the tariff object inside RawTariffWrapper.
@@ -209,6 +277,7 @@ type Connector struct {
 	EnergyPriceEUR   *float64 `json:"energy_price_eur_kwh,omitempty"`
 	EnergyPriceNoVAT *float64 `json:"energy_price_ex_vat_eur_kwh,omitempty"`
 	VATPercent       *float64 `json:"vat_percent,omitempty"`
+	ConditionalPrice bool     `json:"conditional_price,omitempty"`
 }
 
 // EVSE is a normalized charging point within a location.
@@ -224,28 +293,37 @@ type EVSE struct {
 
 // Location is the normalized EV charging station summary/detail.
 type Location struct {
-	ID                 string   `json:"id"`
-	Status             string   `json:"status,omitempty"`
-	Name               string   `json:"name"`
-	Address            string   `json:"address,omitempty"`
-	PostalCode         string   `json:"postal_code,omitempty"`
-	State              string   `json:"state,omitempty"`
-	Country            string   `json:"country,omitempty"`
-	Operator           string   `json:"operator,omitempty"`
-	OperatorWebsite    string   `json:"operator_website,omitempty"`
-	OperatorPhone      string   `json:"operator_phone,omitempty"`
-	Coordinates        *Point   `json:"coordinates,omitempty"`
-	DistanceMeters     *float64 `json:"distance_meters,omitempty"`
-	Open24x7           bool     `json:"open_24x7"`
-	TotalEVSEs         int      `json:"total_evses"`
-	AvailableEVSEs     int      `json:"available_evses"`
-	MaxPowerKW         float64  `json:"max_power_kw"`
-	ConnectorStandards []string `json:"connector_standards,omitempty"`
-	MinEnergyPriceEUR  *float64 `json:"min_energy_price_eur_kwh,omitempty"`
-	PaymentMethods     []string `json:"payment_methods,omitempty"`
-	Facilities         []string `json:"facilities,omitempty"`
-	LatestStatusUpdate string   `json:"latest_status_update,omitempty"`
-	EVSEs              []EVSE   `json:"evses"`
+	ID                     string   `json:"id"`
+	Status                 string   `json:"status,omitempty"`
+	Name                   string   `json:"name"`
+	Address                string   `json:"address,omitempty"`
+	PostalCode             string   `json:"postal_code,omitempty"`
+	State                  string   `json:"state,omitempty"`
+	Country                string   `json:"country,omitempty"`
+	Operator               string   `json:"operator,omitempty"`
+	OperatorWebsite        string   `json:"operator_website,omitempty"`
+	OperatorPhone          string   `json:"operator_phone,omitempty"`
+	Coordinates            *Point   `json:"coordinates,omitempty"`
+	DistanceMeters         *float64 `json:"distance_meters,omitempty"`
+	Open24x7               *bool    `json:"open_24x7,omitempty"`
+	TotalEVSEs             int      `json:"total_evses"`
+	AvailableEVSEs         int      `json:"available_evses"`
+	MatchingAvailableEVSEs *int     `json:"matching_available_evses,omitempty"`
+	MaxPowerKW             float64  `json:"max_power_kw"`
+	ConnectorStandards     []string `json:"connector_standards,omitempty"`
+	MinEnergyPriceEUR      *float64 `json:"min_energy_price_eur_kwh,omitempty"`
+	ConditionalPrice       bool     `json:"conditional_price,omitempty"`
+	PaymentMethods         []string `json:"payment_methods,omitempty"`
+	Facilities             []string `json:"facilities,omitempty"`
+	LatestStatusUpdate     string   `json:"latest_status_update,omitempty"`
+	EVSEs                  []EVSE   `json:"evses"`
+}
+
+// MatchCriteria defines optional EVSE-level connector/power filter criteria.
+type MatchCriteria struct {
+	ConnectorTypes []string
+	PowerMinKW     float64
+	PowerMaxKW     float64
 }
 
 // BoxRequest configures POST /locations over an explicit bounding box.
@@ -278,28 +356,32 @@ type NearRequest struct {
 	PerPage        int
 }
 
-// SearchResult wraps normalized locations and pagination metadata.
+// SearchResult wraps normalized locations and honest page-local pagination metadata.
 type SearchResult struct {
-	Locations  []Location `json:"locations"`
-	Pagination Pagination `json:"pagination"`
-	BBox       BBox       `json:"bbox"`
-	Center     *Point     `json:"center,omitempty"`
-	RadiusM    float64    `json:"radius_meters,omitempty"`
+	Locations       []Location `json:"locations"`
+	ReturnedCount   int        `json:"returned_count"`
+	PageLocalFilter bool       `json:"page_local_filter"`
+	HasMorePages    bool       `json:"has_more_pages"`
+	Pagination      Pagination `json:"pagination"`
+	BBox            BBox       `json:"bbox"`
+	Center          *Point     `json:"center,omitempty"`
+	RadiusM         float64    `json:"radius_meters,omitempty"`
 }
 
 // RouteRequest configures POST /route_planner.
+// Nil numeric pointers use REVE defaults; explicit values (including 0) are preserved and validated.
 type RouteRequest struct {
 	Origin             Point
 	Destination        Point
 	Waypoints          []Point
-	BatteryCapacityKWh float64
-	MaxPowerKW         float64
-	ConsumptionKWh100  float64
-	SOCOrigin          float64
-	SOCDestination     float64
-	SOCMin             float64
-	SOCMax             float64
-	StopRadiusMeters   float64
+	BatteryCapacityKWh *float64
+	MaxPowerKW         *float64
+	ConsumptionKWh100  *float64
+	SOCOrigin          *float64
+	SOCDestination     *float64
+	SOCMin             *float64
+	SOCMax             *float64
+	StopRadiusMeters   *float64
 	ConnectorTypes     []string
 	PowerMinKW         float64
 }
@@ -353,8 +435,8 @@ type RawRouteResponse struct {
 
 // ChargingStop is a normalized intermediate charging stop in a route plan.
 type ChargingStop struct {
-	LocationID          string  `json:"location_id"`
-	Name                string  `json:"name"`
+	LocationID          string  `json:"location_id,omitempty"`
+	Name                string  `json:"name,omitempty"`
 	Address             string  `json:"address,omitempty"`
 	PostalCode          string  `json:"postal_code,omitempty"`
 	Operator            string  `json:"operator,omitempty"`
@@ -394,7 +476,7 @@ func (e *ValidationError) Error() string {
 	return e.Message
 }
 
-// NotFoundError indicates HTTP 404 from REVE.
+// NotFoundError indicates a missing location detail resource (HTTP 404).
 type NotFoundError struct {
 	Resource string
 	Message  string
@@ -405,6 +487,18 @@ func (e *NotFoundError) Error() string {
 		return e.Message
 	}
 	return fmt.Sprintf("%s not found", e.Resource)
+}
+
+// NoRouteError indicates REVE could not produce a feasible EV route for the inputs.
+type NoRouteError struct {
+	Reason string
+}
+
+func (e *NoRouteError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("no feasible EV route found: %s", e.Reason)
+	}
+	return "no feasible EV route found for the requested parameters and filters"
 }
 
 // UpstreamError indicates a network, HTTP, or response-contract error.

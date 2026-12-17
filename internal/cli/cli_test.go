@@ -172,4 +172,49 @@ func TestCLICommands(t *testing.T) {
 			t.Fatalf("mcp run = (%d, called=%v)", code, called)
 		}
 	})
+
+	t.Run("audit regressions: M8/M9/L4/L5 stray args, bad flags, -- terminator, ANSI escape, route-defaults human", func(t *testing.T) {
+		for _, bad := range [][]string{
+			{"stats", "bogus"},
+			{"stats", "--timeout", "-1s"},
+			{"stats", "--human", "false"},
+			{"near", "--city", "madrid", "--available", "false"},
+			{"near", "--city", "madrid", "--at", "40.4,-3.7"},
+			{"near", "--city", "madrid", "--connector", "--available"},
+			{"near", "--city", "madrid", "--page", "-1"},
+			{"near", "--city", "madrid", "--limit", "0"},
+			{"cpos", "--page", "0"},
+			{"version", "oops"},
+			{"mcp", "garbage"},
+			{"show", ".."},
+		} {
+			code, _, _ := runTestCLI(t, srv, bad...)
+			if code != ExitUsage {
+				t.Fatalf("args %v: got exit %d, want ExitUsage (%d)", bad, code, ExitUsage)
+			}
+		}
+
+		// Trailing `--` terminator must be consumed cleanly.
+		code, stdout, stderr := runTestCLI(t, srv, "show", "loc-1", "--")
+		if code != ExitOK || !strings.Contains(stdout, "Estación Sol") {
+			t.Fatalf("show loc-1 -- failed: (%d, out=%s, err=%s)", code, stdout, stderr)
+		}
+
+		// catalog route-defaults --human renders text (L5).
+		code, stdout, _ = runTestCLI(t, srv, "catalog", "route-defaults", "--human")
+		if code != ExitOK || !strings.Contains(stdout, "REVE Route Planner Defaults") {
+			t.Fatalf("catalog route-defaults --human = (%d, %q)", code, stdout)
+		}
+
+		// Negative longitude still works seamlessly.
+		code, stdout, stderr = runTestCLI(t, srv, "near", "--lat", "40.4168", "--lon", "-3.7038")
+		if code != ExitOK || !strings.Contains(stdout, "Estación Sol") {
+			t.Fatalf("near negative lon failed: (%d, err=%s)", code, stderr)
+		}
+
+		// L4: ANSI escapes sanitized in human mode.
+		if got := sanitizeTerminal("Evil\x1b[31mRed\nLine"); strings.Contains(got, "\x1b") || strings.Contains(got, "\n") {
+			t.Fatalf("ANSI/control chars not sanitized: %q", got)
+		}
+	})
 }

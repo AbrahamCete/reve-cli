@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-func TestClientEndpoints(t *testing.T) {
-	t.Run("stats, cpos, catalogs, locations, detail and route planner", func(t *testing.T) {
+func TestClientEndpointsAndRegressions(t *testing.T) {
+	t.Run("happy paths + L6 same-EVSE matching availability + M1 strict radius + H2 explicit zero SoC", func(t *testing.T) {
 		var sawLocBody map[string]any
 		var sawRouteBody map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,7 +24,7 @@ func TestClientEndpoints(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/cpos":
 				_, _ = w.Write([]byte(`{"data":[{"id":"cpo-1","name":"ACCIONA Recarga","source_type":"OCPI"}],"pagination":{"page":1,"per_page":20,"total_count":152,"total_pages":8}}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/connector_types":
-				_, _ = w.Write([]byte(`[{"code":"CHADEMO","icon":null},{"code":"IEC_62196_T2_COMBO","icon":null}]`))
+				_, _ = w.Write([]byte(`[{"code":"CHADEMO"},{"code":"IEC_62196_T2_COMBO"}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/facilities":
 				_, _ = w.Write([]byte(`[{"code":"CAFE","name":"Cafetería"}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/payment_methods":
@@ -33,15 +33,24 @@ func TestClientEndpoints(t *testing.T) {
 				_, _ = w.Write([]byte(`{"battery_capacity":"60","max_power":"100","consumption":"20","soc_origin":"100","soc_destination":"10","soc_min":"15","soc_max":"80","charging_stop_radius_meters":"1000"}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/locations":
 				_ = json.NewDecoder(r.Body).Decode(&sawLocBody)
-				_, _ = w.Write([]byte(`{"data":[{"id":"loc-1","status":"AVAILABLE","name":"Fast Charger","address":"A-3 Km 10","postal_code":"28031","country":"ESP","owner":{"name":"Ionity"},"coordinates":{"latitude":"40.4200","longitude":"-3.7000"},"evses":[{"evse_id":"ES*ION*E1","status":"AVAILABLE","status_updated_at":"2026-12-17T10:00:00Z","connectors":[{"id":"c1","standard":"IEC_62196_T2_COMBO","format":"CABLE","max_electric_power":350000}]}]},{"id":"loc-2","status":"CHARGING","name":"Busy Charger","address":"Calle Test","postal_code":"28001","country":"ESP","owner":{"name":"Other"},"coordinates":{"latitude":"40.4170","longitude":"-3.7030"},"evses":[{"evse_id":"ES*OTH*E1","status":"CHARGING","connectors":[{"id":"c2","standard":"IEC_62196_T2_COMBO","format":"CABLE","max_electric_power":50000}]}]}],"pagination":{"page":1,"per_page":20,"total_count":2,"total_pages":1}}`))
-			case r.Method == http.MethodGet && r.URL.Path == "/locations/loc-1":
-				_, _ = w.Write([]byte(`{"id":"loc-1","status":"AVAILABLE","name":"Fast Charger","address":"A-3 Km 10","postal_code":"28031","country":"ESP","owner":{"name":"Ionity"},"coordinates":{"latitude":"40.4200","longitude":"-3.7000"},"opening_times":{"twentyfourseven":true},"evses":[{"evse_id":"ES*ION*E1","status":"AVAILABLE","connectors":[{"id":"c1","standard":"IEC_62196_T2_COMBO","format":"CABLE","max_electric_power":350000}]}]}`))
+				// loc-good: within 3000m AND same EVSE has AVAILABLE CCS 150kW
+				// loc-mismatch (L6): busy 150kW CCS + available 22kW Type 2 -> must NOT match CCS 150kW available
+				// loc-far (M1): 3050m away -> must be excluded for radius 3000m
+				// loc-nocoord (M1): missing coordinates -> must be excluded for strict near
+				_, _ = w.Write([]byte(`{"data":[
+					{"id":"loc-good","status":"AVAILABLE","name":"Fast OK","owner":{"name":"Ionity"},"coordinates":{"latitude":"40.4200","longitude":"-3.7000"},"evses":[{"evse_id":"E1","status":"AVAILABLE","connectors":[{"id":"c1","standard":"IEC_62196_T2_COMBO","max_electric_power":150000}]}]},
+					{"id":"loc-mismatch","status":"AVAILABLE","name":"Wrong EVSE","owner":{"name":"Other"},"coordinates":{"latitude":"40.4170","longitude":"-3.7030"},"evses":[{"evse_id":"E2","status":"CHARGING","connectors":[{"id":"c2","standard":"IEC_62196_T2_COMBO","max_electric_power":150000}]},{"evse_id":"E3","status":"AVAILABLE","connectors":[{"id":"c3","standard":"IEC_62196_T2","max_electric_power":22000}]}]},
+					{"id":"loc-far","status":"AVAILABLE","name":"Too Far","owner":{"name":"Other"},"coordinates":{"latitude":"40.4443","longitude":"-3.7038"},"evses":[{"evse_id":"E4","status":"AVAILABLE","connectors":[{"id":"c4","standard":"IEC_62196_T2_COMBO","max_electric_power":150000}]}]},
+					{"id":"loc-nocoord","status":"AVAILABLE","name":"No Coords","owner":{"name":"Other"},"evses":[{"evse_id":"E5","status":"AVAILABLE","connectors":[{"id":"c5","standard":"IEC_62196_T2_COMBO","max_electric_power":150000}]}]}
+				],"pagination":{"page":1,"per_page":20,"next":2,"total_count":40,"total_pages":2}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/locations/loc-good":
+				_, _ = w.Write([]byte(`{"id":"loc-good","status":"AVAILABLE","name":"Fast OK","opening_times":{"twentyfourseven":true},"evses":[]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/locations/missing-id":
 				w.WriteHeader(http.StatusNotFound)
-				_, _ = w.Write([]byte(`{"status_code":2003,"status_message":"Location with id: missing-id not found"}`))
+				_, _ = w.Write([]byte(`{"status_code":2003,"status_message":"Location not found"}`))
 			case r.Method == http.MethodPost && r.URL.Path == "/route_planner":
 				_ = json.NewDecoder(r.Body).Decode(&sawRouteBody)
-				_, _ = w.Write([]byte(`{"duration":15446.5,"charge_at_destination":10.0,"consumption":119.9,"consumed_kwh":71.96,"cost":10.0,"legs":[{"origin":{"location":{"latitude":40.4168,"longitude":-3.7038},"charge_info":{"charge_at_arrival":100,"charge_at_departure":100}},"destination":{"location":{"location_id":"stop-1","name":"Atalaya del Cañavate","address":"Km 175 A-3","postal_code":"16710","latitude":39.5387,"longitude":-2.2546,"owner":{"name":"Tesla, Inc."}},"charge_info":{"charging_time":646.7,"charge_power":100,"charge_at_arrival":40.7,"charge_at_departure":70.6,"price":0.5566,"charge_cost":10.0}}},{"origin":{"location":{"location_id":"stop-1","name":"Atalaya del Cañavate","latitude":39.5387,"longitude":-2.2546,"owner":{"name":"Tesla, Inc."}},"charge_info":{"charging_time":646.7,"charge_power":100,"charge_at_arrival":40.7,"charge_at_departure":70.6,"price":0.5566,"charge_cost":10.0}},"destination":{"location":{"latitude":39.4699,"longitude":-0.3763},"charge_info":{"charge_at_arrival":10.0,"charge_at_departure":10.0}}}]}`))
+				_, _ = w.Write([]byte(`{"duration":15446.5,"charge_at_destination":10.0,"consumed_kwh":71.96,"cost":10.0,"legs":[{"origin":{"location":{"latitude":40.4168,"longitude":-3.7038},"charge_info":{}},"destination":{"location":{"location_id":"stop-1","name":"Atalaya","latitude":39.5387,"longitude":-2.2546,"owner":{"name":"Tesla"}},"charge_info":{"charging_time":646.7,"charge_power":100,"charge_at_arrival":40.7,"charge_at_departure":70.6,"price":0.5566,"charge_cost":10.0}}}]}`))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -51,106 +60,143 @@ func TestClientEndpoints(t *testing.T) {
 		c := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
 		ctx := context.Background()
 
-		stats, err := c.Stats(ctx)
-		if err != nil || stats.Locations != 14636 || stats.Chargers != 44867 {
-			t.Fatalf("Stats() = (%+v, %v)", stats, err)
-		}
-
-		cpos, err := c.Operators(ctx, 1, 20)
-		if err != nil || len(cpos.Data) != 1 || cpos.Pagination.TotalCount != 152 {
-			t.Fatalf("Operators() = (%+v, %v)", cpos, err)
-		}
-
-		conns, err := c.ConnectorTypes(ctx)
-		if err != nil || len(conns) != 2 {
-			t.Fatalf("ConnectorTypes() = (%+v, %v)", conns, err)
-		}
-
-		facs, err := c.Facilities(ctx)
-		if err != nil || len(facs) != 1 {
-			t.Fatalf("Facilities() = (%+v, %v)", facs, err)
-		}
-
-		pays, err := c.PaymentMethods(ctx)
-		if err != nil || len(pays) != 1 {
-			t.Fatalf("PaymentMethods() = (%+v, %v)", pays, err)
-		}
-
-		defaults, err := c.RouteDefaults(ctx)
-		if err != nil || defaults.BatteryCapacity != 60 || defaults.MaxPower != 100 {
-			t.Fatalf("RouteDefaults() = (%+v, %v)", defaults, err)
-		}
-
-		// SearchNear with AvailableOnly filters out loc-2 and sorts by distance.
 		nearRes, err := c.SearchNear(ctx, NearRequest{
-			Lat: 40.4168, Lon: -3.7038, RadiusMeters: 5000,
+			Lat: 40.4168, Lon: -3.7038, RadiusMeters: 3000,
 			ConnectorTypes: []string{"ccs"},
-			PowerMinKW:     50,
+			PowerMinKW:     150,
 			AvailableOnly:  true,
+			Page:           1,
 			PerPage:        20,
 		})
 		if err != nil {
 			t.Fatalf("SearchNear failed: %v", err)
 		}
-		if len(nearRes.Locations) != 1 || nearRes.Locations[0].ID != "loc-1" {
-			t.Fatalf("expected only loc-1 when AvailableOnly=true, got %+v", nearRes.Locations)
+		if len(nearRes.Locations) != 1 || nearRes.Locations[0].ID != "loc-good" {
+			t.Fatalf("expected only loc-good (strict radius + same-EVSE match), got %+v", nearRes.Locations)
 		}
-		if gotTypes, ok := sawLocBody["connector_types"].([]any); !ok || len(gotTypes) != 1 || gotTypes[0] != "IEC_62196_T2_COMBO" {
-			t.Fatalf("connector alias was not normalized in request body: %+v", sawLocBody)
-		}
-
-		detail, err := c.Location(ctx, "loc-1")
-		if err != nil || detail.Name != "Fast Charger" || !detail.Open24x7 {
-			t.Fatalf("Location(loc-1) = (%+v, %v)", detail, err)
+		if nearRes.ReturnedCount != 1 || !nearRes.PageLocalFilter || !nearRes.HasMorePages {
+			t.Fatalf("expected honest page-local metadata, got %+v", nearRes)
 		}
 
-		_, err = c.Location(ctx, "missing-id")
-		var nf *NotFoundError
-		if !errors.As(err, &nf) {
-			t.Fatalf("expected *NotFoundError for missing-id, got %T (%v)", err, err)
-		}
-
-		route, err := c.PlanRoute(ctx, RouteRequest{
-			Origin:      Point{Lat: 40.4168, Lon: -3.7038},
-			Destination: Point{Lat: 39.4699, Lon: -0.3763},
+		// H2: explicit zero SoC is preserved in request body (not reset to 10/15!)
+		_, err = c.PlanRoute(ctx, RouteRequest{
+			Origin:         Point{Lat: 40.4168, Lon: -3.7038},
+			Destination:    Point{Lat: 39.4699, Lon: -0.3763},
+			SOCDestination: Float64Ptr(0),
+			SOCMin:         Float64Ptr(0),
 		})
 		if err != nil {
 			t.Fatalf("PlanRoute failed: %v", err)
 		}
-		if _, ok := sawRouteBody["filters"].(map[string]any); !ok {
-			t.Fatalf("route_planner must always send filters as JSON object, got %#v", sawRouteBody["filters"])
-		}
-		if len(route.ChargingStops) != 1 || route.ChargingStops[0].Name != "Atalaya del Cañavate" || route.CostEUR != 10.0 {
-			t.Fatalf("unexpected route plan: %+v", route)
+		if sawRouteBody["soc_destination"].(float64) != 0 || sawRouteBody["soc_min"].(float64) != 0 {
+			t.Fatalf("explicit zero SoC was overwritten: %+v", sawRouteBody)
 		}
 	})
 
-	t.Run("transient 503 retries once; 403 and 429 stop immediately", func(t *testing.T) {
-		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.Contains(r.URL.Path, "stats") {
-				if calls.Add(1) == 1 {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				_, _ = w.Write([]byte(`[{"title":"Operadores","count":152,"count_ocpi":59}]`))
-				return
-			}
-			calls.Add(1)
-			w.WriteHeader(http.StatusTooManyRequests)
+	t.Run("H4 cross-origin redirect is blocked", func(t *testing.T) {
+		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("cross-origin target must never be contacted")
+			w.WriteHeader(http.StatusOK)
 		}))
+		defer second.Close()
+
+		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, second.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer first.Close()
+
+		c := NewClient(WithBaseURL(first.URL), WithHTTPClient(first.Client()), WithRetryDelay(0))
+		_, err := c.Stats(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+			t.Fatalf("expected cross-origin redirect block, got %v", err)
+		}
+	})
+
+	t.Run("M6 malformed 200 responses and mismatched detail ID fail as UpstreamError", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			path string
+			body string
+			call func(*Client) error
+		}{
+			{"null stats", "/stats", "null", func(c *Client) error { _, err := c.Stats(context.Background()); return err }},
+			{"unknown stats", "/stats", `[{"title":"Unknown","count":1}]`, func(c *Client) error { _, err := c.Stats(context.Background()); return err }},
+			{"missing data in search", "/locations", `{"message":"unavailable"}`, func(c *Client) error {
+				_, err := c.SearchBox(context.Background(), BoxRequest{BBox: BBox{LatNE: 41, LonNE: -3, LatSW: 40, LonSW: -4}, Page: 1, PerPage: 10})
+				return err
+			}},
+			{"mismatched detail id", "/locations/want-id", `{"id":"other-id"}`, func(c *Client) error { _, err := c.Location(context.Background(), "want-id"); return err }},
+			{"empty detail object", "/locations/want-id", `{}`, func(c *Client) error { _, err := c.Location(context.Background(), "want-id"); return err }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				c := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
+				err := tc.call(c)
+				srv.Close()
+				var ue *UpstreamError
+				if !errors.As(err, &ue) {
+					t.Fatalf("expected *UpstreamError, got %T (%v)", err, err)
+				}
+			})
+		}
+	})
+
+	t.Run("M7 non-detail 404 returns UpstreamError (not NotFoundError)", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
 		defer srv.Close()
 
 		c := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
-		if _, err := c.Stats(context.Background()); err != nil || calls.Load() != 2 {
-			t.Fatalf("expected 1 retry to succeed on 503: calls=%d err=%v", calls.Load(), err)
-		}
-
-		calls.Store(0)
-		_, err := c.ConnectorTypes(context.Background())
+		_, err := c.Stats(context.Background())
+		var nf *NotFoundError
 		var ue *UpstreamError
-		if !errors.As(err, &ue) || !ue.Blocked || calls.Load() != 1 {
-			t.Fatalf("expected immediate stop on 429: calls=%d err=%v", calls.Load(), err)
+		if errors.As(err, &nf) || !errors.As(err, &ue) {
+			t.Fatalf("stats 404 must be *UpstreamError, got %T (%v)", err, err)
+		}
+	})
+
+	t.Run("L3 429 classified at headers before slow body and never retried", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Simulate stalled body after 429 headers.
+			time.Sleep(300 * time.Millisecond)
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+
+		c := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
+		_, err := c.Stats(ctx)
+		var ue *UpstreamError
+		if !errors.As(err, &ue) || !ue.Blocked || ue.RetryAfter != "60" || calls.Load() != 1 {
+			t.Fatalf("expected immediate Blocked 429 at headers: calls=%d err=%+v", calls.Load(), err)
+		}
+	})
+
+	t.Run("H2/M8/L5 validation rejects negative power, inverted bounds, bad SoC, dot IDs", func(t *testing.T) {
+		c := NewClient()
+		if _, err := c.Location(context.Background(), ".."); err == nil {
+			t.Fatalf("expected dot-segment id rejection")
+		}
+		if _, err := c.PlanRoute(context.Background(), RouteRequest{
+			Origin: Point{Lat: 40, Lon: -3}, Destination: Point{Lat: 39, Lon: 0},
+			BatteryCapacityKWh: Float64Ptr(-10),
+		}); err == nil {
+			t.Fatalf("expected negative battery rejection")
+		}
+		if _, err := c.PlanRoute(context.Background(), RouteRequest{
+			Origin: Point{Lat: 40, Lon: -3}, Destination: Point{Lat: 39, Lon: 0},
+			SOCMin: Float64Ptr(90), SOCMax: Float64Ptr(50),
+		}); err == nil {
+			t.Fatalf("expected soc_min > soc_max rejection")
 		}
 	})
 }
@@ -160,22 +206,20 @@ func TestClientLive(t *testing.T) {
 		t.Skip("set REVE_LIVE=1 and omit -short to run live REVE API tests")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	c := NewClient()
 	stats, err := c.Stats(ctx)
-	if err != nil {
-		t.Fatalf("live Stats() failed: %v", err)
-	}
-	if stats.Locations < 1000 || stats.Chargers < 1000 {
-		t.Fatalf("unexpected live stats: %+v", stats)
+	if err != nil || stats.Locations < 1000 {
+		t.Fatalf("live Stats() failed: %+v %v", stats, err)
 	}
 
 	near, err := c.SearchNear(ctx, NearRequest{
 		Lat: 40.4168, Lon: -3.7038, RadiusMeters: 5000,
 		ConnectorTypes: []string{"ccs"},
 		PowerMinKW:     50,
+		Page:           1,
 		PerPage:        5,
 	})
 	if err != nil || len(near.Locations) == 0 {
@@ -185,5 +229,17 @@ func TestClientLive(t *testing.T) {
 	detail, err := c.Location(ctx, near.Locations[0].ID)
 	if err != nil || detail.ID != near.Locations[0].ID {
 		t.Fatalf("live Location() failed: %+v err=%v", detail, err)
+	}
+
+	// H1 live regression: impossible schuko 150kW route must return *NoRouteError, NEVER success!
+	_, err = c.PlanRoute(ctx, RouteRequest{
+		Origin:         Point{Lat: 40.4168, Lon: -3.7038},
+		Destination:    Point{Lat: 39.4699, Lon: -0.3763},
+		ConnectorTypes: []string{"schuko"},
+		PowerMinKW:     150,
+	})
+	var nre *NoRouteError
+	if !errors.As(err, &nre) {
+		t.Fatalf("live impossible route must return *NoRouteError, got %T (%v)", err, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 const (
 	earthRadiusMeters = 6371000.0
+	minSearchRadiusM  = 1.0
 	maxSearchRadiusM  = 200000.0 // 200 km safety cap
 )
 
@@ -71,30 +72,57 @@ func ParseCoord(raw string) (Point, error) {
 	return Point{Lat: lat, Lon: lon}, nil
 }
 
-// BoundingBox computes a WGS84 bounding box around (lat, lon) with radiusMeters.
+// BoundingBox computes a spherical WGS84 bounding box guaranteed to enclose
+// all points within radiusMeters of (lat, lon).
 func BoundingBox(lat, lon, radiusMeters float64) (BBox, error) {
 	if err := ValidatePoint(lat, lon); err != nil {
 		return BBox{}, err
 	}
-	if math.IsNaN(radiusMeters) || math.IsInf(radiusMeters, 0) || radiusMeters <= 0 || radiusMeters > maxSearchRadiusM {
+	if math.IsNaN(radiusMeters) || math.IsInf(radiusMeters, 0) || radiusMeters < minSearchRadiusM || radiusMeters > maxSearchRadiusM {
 		return BBox{}, &ValidationError{
 			Field:   "radius",
-			Message: fmt.Sprintf("must be between 1 and %.0f meters", maxSearchRadiusM),
+			Message: fmt.Sprintf("must be between %.0f and %.0f meters", minSearchRadiusM, maxSearchRadiusM),
 		}
 	}
 
-	latDelta := (radiusMeters / earthRadiusMeters) * (180.0 / math.Pi)
-	cosLat := math.Cos(lat * math.Pi / 180.0)
-	if math.Abs(cosLat) < 1e-6 {
-		cosLat = 1e-6
+	angDist := radiusMeters / earthRadiusMeters
+	latRad := lat * math.Pi / 180.0
+	lonRad := lon * math.Pi / 180.0
+
+	minLat := latRad - angDist
+	maxLat := latRad + angDist
+
+	var minLon, maxLon float64
+	if minLat <= -math.Pi/2 || maxLat >= math.Pi/2 {
+		// Bounding box crosses a pole: enclose all longitudes.
+		minLat = math.Max(minLat, -math.Pi/2)
+		maxLat = math.Min(maxLat, math.Pi/2)
+		minLon = -math.Pi
+		maxLon = math.Pi
+	} else {
+		sinRatio := math.Sin(angDist) / math.Cos(latRad)
+		if sinRatio >= 1.0 {
+			minLon = -math.Pi
+			maxLon = math.Pi
+		} else {
+			deltaLon := math.Asin(sinRatio)
+			minLon = lonRad - deltaLon
+			maxLon = lonRad + deltaLon
+			if minLon < -math.Pi || maxLon > math.Pi {
+				// Antimeridian wrap cannot be represented as one non-wrapping REVE box.
+				return BBox{}, &ValidationError{
+					Field:   "longitude",
+					Message: "search radius crosses the antimeridian (±180°), which REVE single-box queries cannot represent",
+				}
+			}
+		}
 	}
-	lonDelta := latDelta / cosLat
 
 	return BBox{
-		LatNE: clamp(lat+latDelta, -90, 90),
-		LonNE: clamp(lon+lonDelta, -180, 180),
-		LatSW: clamp(lat-latDelta, -90, 90),
-		LonSW: clamp(lon-lonDelta, -180, 180),
+		LatNE: maxLat * 180.0 / math.Pi,
+		LonNE: maxLon * 180.0 / math.Pi,
+		LatSW: minLat * 180.0 / math.Pi,
+		LonSW: minLon * 180.0 / math.Pi,
 	}, nil
 }
 
@@ -107,16 +135,12 @@ func HaversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
 
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
 		math.Cos(rLat1)*math.Cos(rLat2)*math.Sin(dLon/2)*math.Sin(dLon/2)
+	// Clamp to [0, 1] so floating-point overshoot at antipodes never yields NaN.
+	if a < 0 {
+		a = 0
+	} else if a > 1 {
+		a = 1
+	}
 	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 	return earthRadiusMeters * c
-}
-
-func clamp(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

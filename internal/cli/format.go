@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 
 	"github.com/AbrahamCete/reve-cli/internal/reve"
 )
@@ -14,6 +15,36 @@ func writeJSON(w io.Writer, v any) error {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// sanitizeTerminal strips/escapes control characters and ANSI escape sequences
+// from untrusted upstream strings before writing to a human terminal.
+func sanitizeTerminal(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inCSI := false
+	for _, r := range s {
+		if inCSI {
+			if r >= 0x40 && r <= 0x7E {
+				inCSI = false
+			}
+			continue
+		}
+		if r == 0x1B {
+			inCSI = true
+			continue
+		}
+		if r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func writeHumanStats(w io.Writer, s reve.Stats) {
@@ -26,6 +57,11 @@ func writeHumanStats(w io.Writer, s reve.Stats) {
 
 func writeHumanSearch(w io.Writer, res reve.SearchResult) {
 	if len(res.Locations) == 0 {
+		if res.HasMorePages && res.Pagination.Next != nil {
+			fmt.Fprintf(w, "No matching locations on page %d/%d (more upstream pages available: try --page %d or a larger --limit).\n",
+				res.Pagination.Page, res.Pagination.TotalPages, *res.Pagination.Next)
+			return
+		}
 		fmt.Fprintln(w, "No charging locations found matching your filters.")
 		return
 	}
@@ -40,61 +76,83 @@ func writeHumanSearch(w io.Writer, res reve.SearchResult) {
 		}
 		price := ""
 		if loc.MinEnergyPriceEUR != nil {
-			price = fmt.Sprintf("  from %.3f EUR/kWh", *loc.MinEnergyPriceEUR)
+			cond := ""
+			if loc.ConditionalPrice {
+				cond = "*"
+			}
+			price = fmt.Sprintf("  from %.3f EUR/kWh%s", *loc.MinEnergyPriceEUR, cond)
 		}
-		fmt.Fprintf(w, "%s  [%d/%d avail  %.0f kW%s%s]\n",
-			loc.Name, loc.AvailableEVSEs, loc.TotalEVSEs, loc.MaxPowerKW, price, dist)
+		availLabel := fmt.Sprintf("%d/%d avail", loc.AvailableEVSEs, loc.TotalEVSEs)
+		if loc.MatchingAvailableEVSEs != nil {
+			availLabel = fmt.Sprintf("%d match-avail (%d/%d site)", *loc.MatchingAvailableEVSEs, loc.AvailableEVSEs, loc.TotalEVSEs)
+		}
+		fmt.Fprintf(w, "%s  [%s  %.0f kW%s%s]\n",
+			sanitizeTerminal(loc.Name), availLabel, loc.MaxPowerKW, price, dist)
 		fmt.Fprintf(w, "  ID: %s | Operator: %s | %s %s\n",
-			loc.ID, loc.Operator, loc.Address, loc.PostalCode)
+			sanitizeTerminal(loc.ID), sanitizeTerminal(loc.Operator), sanitizeTerminal(loc.Address), sanitizeTerminal(loc.PostalCode))
 		if len(loc.ConnectorStandards) > 0 {
-			fmt.Fprintf(w, "  Connectors: %s", strings.Join(loc.ConnectorStandards, ", "))
+			fmt.Fprintf(w, "  Connectors: %s", sanitizeTerminal(strings.Join(loc.ConnectorStandards, ", ")))
 			if loc.LatestStatusUpdate != "" {
-				fmt.Fprintf(w, " | Updated: %s", loc.LatestStatusUpdate)
+				fmt.Fprintf(w, " | Updated: %s", sanitizeTerminal(loc.LatestStatusUpdate))
 			}
 			fmt.Fprintln(w)
 		}
 	}
-	fmt.Fprintf(w, "\nShowing %d location(s) (page %d/%d, total %d)\n",
-		len(res.Locations), res.Pagination.Page, res.Pagination.TotalPages, res.Pagination.TotalCount)
+	note := ""
+	if res.PageLocalFilter {
+		note = "; filtered/sorted within this upstream page"
+	}
+	fmt.Fprintf(w, "\nShowing %d matching location(s) (upstream page %d/%d, upstream total %d%s)\n",
+		res.ReturnedCount, res.Pagination.Page, res.Pagination.TotalPages, res.Pagination.TotalCount, note)
 }
 
 func writeHumanLocation(w io.Writer, loc reve.Location) {
-	fmt.Fprintf(w, "%s (%s)\n", loc.Name, loc.ID)
-	fmt.Fprintf(w, "Operator: %s", loc.Operator)
+	fmt.Fprintf(w, "%s (%s)\n", sanitizeTerminal(loc.Name), sanitizeTerminal(loc.ID))
+	fmt.Fprintf(w, "Operator: %s", sanitizeTerminal(loc.Operator))
 	if loc.OperatorPhone != "" {
-		fmt.Fprintf(w, " | Tel: %s", loc.OperatorPhone)
+		fmt.Fprintf(w, " | Tel: %s", sanitizeTerminal(loc.OperatorPhone))
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "Address:  %s, %s %s\n", loc.Address, loc.PostalCode, loc.Country)
+	fmt.Fprintf(w, "Address:  %s, %s %s\n", sanitizeTerminal(loc.Address), sanitizeTerminal(loc.PostalCode), sanitizeTerminal(loc.Country))
 	if loc.Coordinates != nil {
 		fmt.Fprintf(w, "Coords:   %.6f, %.6f\n", loc.Coordinates.Lat, loc.Coordinates.Lon)
 	}
-	hours := "check operator"
-	if loc.Open24x7 {
-		hours = "24/7"
+	hours := "unknown (check operator)"
+	if loc.Open24x7 != nil {
+		if *loc.Open24x7 {
+			hours = "24/7"
+		} else {
+			hours = "scheduled (not 24/7)"
+		}
 	}
 	fmt.Fprintf(w, "Status:   %d/%d available | Max %.0f kW | Hours: %s\n",
 		loc.AvailableEVSEs, loc.TotalEVSEs, loc.MaxPowerKW, hours)
 	if loc.MinEnergyPriceEUR != nil {
-		fmt.Fprintf(w, "Price:    from %.3f EUR/kWh (incl. VAT)\n", *loc.MinEnergyPriceEUR)
+		cond := ""
+		if loc.ConditionalPrice {
+			cond = " (time/condition-restricted lower bound)"
+		}
+		fmt.Fprintf(w, "Price:    from %.3f EUR/kWh incl. VAT%s\n", *loc.MinEnergyPriceEUR, cond)
 	}
 	if len(loc.PaymentMethods) > 0 {
-		fmt.Fprintf(w, "Payments: %s\n", strings.Join(loc.PaymentMethods, ", "))
+		fmt.Fprintf(w, "Payments: %s\n", sanitizeTerminal(strings.Join(loc.PaymentMethods, ", ")))
 	}
 	if len(loc.EVSEs) > 0 {
 		fmt.Fprintln(w, "\nEVSEs:")
 		for _, e := range loc.EVSEs {
 			conns := make([]string, 0, len(e.Connectors))
 			for _, c := range e.Connectors {
-				entry := fmt.Sprintf("%s %.0fkW", c.Standard, c.MaxPowerKW)
+				entry := fmt.Sprintf("%s %.0fkW", sanitizeTerminal(c.Standard), c.MaxPowerKW)
 				if c.EnergyPriceEUR != nil {
-					entry += fmt.Sprintf(" (%.3f EUR/kWh)", *c.EnergyPriceEUR)
+					entry += fmt.Sprintf(" (from %.3f EUR/kWh)", *c.EnergyPriceEUR)
+				} else if c.EnergyPriceNoVAT != nil {
+					entry += fmt.Sprintf(" (from %.3f EUR/kWh ex-VAT)", *c.EnergyPriceNoVAT)
 				}
 				conns = append(conns, entry)
 			}
-			fmt.Fprintf(w, "  %-18s [%-11s] %s", e.EVSEID, e.Status, strings.Join(conns, ", "))
+			fmt.Fprintf(w, "  %-18s [%-11s] %s", sanitizeTerminal(e.EVSEID), sanitizeTerminal(e.Status), strings.Join(conns, ", "))
 			if e.StatusUpdatedAt != "" {
-				fmt.Fprintf(w, "  @ %s", e.StatusUpdatedAt)
+				fmt.Fprintf(w, "  @ %s", sanitizeTerminal(e.StatusUpdatedAt))
 			}
 			fmt.Fprintln(w)
 		}
@@ -109,13 +167,13 @@ func writeHumanRoute(w io.Writer, plan reve.RoutePlan) {
 	fmt.Fprintf(w, "Duration: %dh %02dm | Consumed: %.2f kWh | Arrival SoC: %.1f%% | Est. cost: %.2f EUR\n",
 		hours, mins, plan.ConsumedKWh, plan.ChargeAtDestinationPercent, plan.CostEUR)
 	if len(plan.ChargingStops) == 0 {
-		fmt.Fprintln(w, "Charging stops: none required")
+		fmt.Fprintln(w, "Charging stops: none required (direct leg feasible)")
 		return
 	}
 	fmt.Fprintf(w, "\nCharging stops (%d):\n", len(plan.ChargingStops))
 	for i, s := range plan.ChargingStops {
-		fmt.Fprintf(w, "  %d. %s (%s)\n", i+1, s.Name, s.Operator)
-		fmt.Fprintf(w, "     ID: %s | %s %s\n", s.LocationID, s.Address, s.PostalCode)
+		fmt.Fprintf(w, "  %d. %s (%s)\n", i+1, sanitizeTerminal(s.Name), sanitizeTerminal(s.Operator))
+		fmt.Fprintf(w, "     ID: %s | %s %s\n", sanitizeTerminal(s.LocationID), sanitizeTerminal(s.Address), sanitizeTerminal(s.PostalCode))
 		fmt.Fprintf(w, "     Charge: %.1f%% -> %.1f%% (%.1f min @ %.0f kW, %.3f EUR/kWh, est. %.2f EUR)\n",
 			s.SOCArrivalPercent, s.SOCDeparturePercent, s.ChargingTimeMinutes, s.ChargePowerKW, s.PriceEURPerKWh, s.EstimatedCostEUR)
 	}
@@ -123,7 +181,7 @@ func writeHumanRoute(w io.Writer, plan reve.RoutePlan) {
 
 func writeHumanCPOs(w io.Writer, list reve.CPOList) {
 	for _, c := range list.Data {
-		fmt.Fprintf(w, "%-36s  %-8s  %s\n", c.ID, c.SourceType, c.Name)
+		fmt.Fprintf(w, "%-36s  %-8s  %s\n", sanitizeTerminal(c.ID), sanitizeTerminal(c.SourceType), sanitizeTerminal(c.Name))
 	}
 	fmt.Fprintf(w, "\nPage %d/%d (total %d operators)\n",
 		list.Pagination.Page, list.Pagination.TotalPages, list.Pagination.TotalCount)
@@ -132,9 +190,20 @@ func writeHumanCPOs(w io.Writer, list reve.CPOList) {
 func writeHumanCatalog(w io.Writer, items []reve.CatalogItem) {
 	for _, it := range items {
 		if it.Name != "" {
-			fmt.Fprintf(w, "%-28s  %s\n", it.Code, it.Name)
+			fmt.Fprintf(w, "%-28s  %s\n", sanitizeTerminal(it.Code), sanitizeTerminal(it.Name))
 		} else {
-			fmt.Fprintln(w, it.Code)
+			fmt.Fprintln(w, sanitizeTerminal(it.Code))
 		}
 	}
+}
+
+func writeHumanRouteDefaults(w io.Writer, d reve.RouteDefaults) {
+	fmt.Fprintln(w, "REVE Route Planner Defaults:")
+	fmt.Fprintf(w, "  Battery capacity:    %.0f kWh\n", float64(d.BatteryCapacity))
+	fmt.Fprintf(w, "  Max charge power:    %.0f kW\n", float64(d.MaxPower))
+	fmt.Fprintf(w, "  Consumption:         %.0f kWh/100km\n", float64(d.Consumption))
+	fmt.Fprintf(w, "  Origin SoC:          %.0f%%\n", float64(d.SOCOrigin))
+	fmt.Fprintf(w, "  Destination SoC:     %.0f%%\n", float64(d.SOCDestination))
+	fmt.Fprintf(w, "  Stop SoC range:      %.0f%% - %.0f%%\n", float64(d.SOCMin), float64(d.SOCMax))
+	fmt.Fprintf(w, "  Stop search radius:  %.0f m\n", float64(d.ChargingStopRadius))
 }

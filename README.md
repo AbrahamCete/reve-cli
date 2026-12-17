@@ -80,7 +80,7 @@ reve catalog route-defaults
 | `0` | Success |
 | `1` | Network, upstream HTTP, response contract, or runtime error |
 | `2` | Invalid flags, missing required arguments, or invalid coordinates |
-| `3` | Location not found (`HTTP 404`) |
+| `3` | Location not found (`HTTP 404`) or no feasible EV route found |
 
 ## MCP Server (`reve mcp`)
 
@@ -110,9 +110,11 @@ All 6 exposed tools declare `readOnlyHint: true`, `destructiveHint: false`, `ide
 
 ## Privacy, Limits, and Caveats
 
-- **No account, credentials, or telemetry**: nothing is stored on disk; `reve-cli` only talks to `https://www.mapareve.es/api/public/v1` (or `REVE_BASE_URL` if overridden). Optional `REVE_API_KEY` sends `x-api-key` if you have external API access.
+- **No account, credentials, or telemetry**: nothing is stored on disk; `reve-cli` only talks to `https://www.mapareve.es/api/public/v1` (or `REVE_BASE_URL` if overridden) and blocks cross-origin and HTTPS→HTTP downgrade redirects.
+- **Page-local filtering and sorting**: REVE paginates upstream before `reve-cli` applies strict radius filtering, distance sorting, and `--available` (which requires an `AVAILABLE` EVSE that also matches `--connector` / `--min-power`). Check `has_more_pages` and `pagination` or increase `--limit` (up to `100`).
+- **Tariffs & hours**: `min_energy_price_eur_kwh` is a EUR lower bound across reported ENERGY components (marked `conditional_price: true` when time/day/restriction rules or multiple tiers apply; components missing VAT never fabricate tax-inclusive prices). `open_24x7` is omitted when search records do not include `opening_times`.
 - **Data freshness**: live availability (`AVAILABLE`, `CHARGING`, `OUTOFORDER`) and tariffs depend on each OCPI operator; `reve-cli` surfaces `status_updated_at` and never guarantees physical charger availability.
-- **Polite retries**: retries at most once on transient `5xx`/network errors and **stops immediately without retrying** on HTTP `403` or `429`. Never bypasses CAPTCHAs or WAF challenges.
+- **Polite retries**: retries at most once on transient `5xx`/network errors within remaining timeout budget and **stops immediately without retrying** on HTTP `403` or `429`. Never bypasses CAPTCHAs or WAF challenges.
 - **Attribution**: data originates from REVE / MITECO (RIPREE) and participating charge point operators.
 
 ## Development & Tests

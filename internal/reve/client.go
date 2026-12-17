@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,10 +19,10 @@ const (
 	// DefaultBaseURL is REVE's public keyless API host.
 	DefaultBaseURL = "https://www.mapareve.es/api/public/v1"
 
-	// DefaultTimeout bounds ordinary HTTP lookups.
+	// DefaultTimeout bounds ordinary HTTP lookups when ctx has no deadline.
 	DefaultTimeout = 20 * time.Second
 
-	// DefaultRouteTimeout bounds POST /route_planner calls, which take ~5-15s.
+	// DefaultRouteTimeout bounds POST /route_planner calls when ctx has no deadline.
 	DefaultRouteTimeout = 45 * time.Second
 
 	// DefaultRetryDelay is the pause before a single retry on transient 5xx/network errors.
@@ -33,12 +34,11 @@ const (
 	maxResponseBytes = 8 << 20 // 8 MiB safety cap
 )
 
-// Client queries Spain's official REVE EV charging network.
+// Client queries Spain's official REVE EV charging network (keyless public API).
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
 	userAgent  string
-	apiKey     string
 	retryDelay time.Duration
 }
 
@@ -48,23 +48,19 @@ type ClientOption func(*Client)
 // WithBaseURL overrides the upstream base URL.
 func WithBaseURL(baseURL string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = strings.TrimRight(baseURL, "/")
+		c.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	}
 }
 
-// WithHTTPClient supplies a custom HTTP client.
+// WithHTTPClient supplies a custom HTTP client (a same-origin CheckRedirect guard is enforced).
 func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(c *Client) {
 		if hc != nil {
-			c.httpClient = hc
+			cloned := *hc
+			cloned.Timeout = 0 // operation deadlines come from ctx so long routes aren't chopped
+			cloned.CheckRedirect = sameOriginCheckRedirect
+			c.httpClient = &cloned
 		}
-	}
-}
-
-// WithAPIKey sets an optional x-api-key header (for external API usage).
-func WithAPIKey(key string) ClientOption {
-	return func(c *Client) {
-		c.apiKey = strings.TrimSpace(key)
 	}
 }
 
@@ -77,12 +73,12 @@ func WithRetryDelay(d time.Duration) ClientOption {
 	}
 }
 
-// NewClient constructs a Client with safe defaults.
+// NewClient constructs a Client with safe defaults and same-origin redirect enforcement.
 func NewClient(opts ...ClientOption) *Client {
 	c := &Client{
 		baseURL: DefaultBaseURL,
 		httpClient: &http.Client{
-			Timeout: DefaultTimeout,
+			CheckRedirect: sameOriginCheckRedirect,
 		},
 		userAgent:  DefaultUserAgent,
 		retryDelay: DefaultRetryDelay,
@@ -93,39 +89,61 @@ func NewClient(opts ...ClientOption) *Client {
 	return c
 }
 
+// sameOriginCheckRedirect blocks cross-origin and HTTPS->HTTP downgrade redirects.
+func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("stopped after 5 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	orig := via[0].URL
+	next := req.URL
+	if !strings.EqualFold(orig.Scheme, next.Scheme) || !strings.EqualFold(orig.Host, next.Host) {
+		return fmt.Errorf("blocked cross-origin redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, next.Scheme, next.Host)
+	}
+	return nil
+}
+
 // Stats returns national counts of operators, locations, chargers, and connectors.
 func (c *Client) Stats(ctx context.Context) (Stats, error) {
 	var raw []RawStatItem
-	if err := c.doJSON(ctx, http.MethodGet, "/stats", nil, &raw); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, "/stats", nil, &raw, false); err != nil {
 		return Stats{}, err
 	}
-	return NormalizeStats(raw), nil
+	return NormalizeStats(raw)
 }
 
 // Operators returns a paginated list of charge point operators (CPOs).
 func (c *Client) Operators(ctx context.Context, page, perPage int) (CPOList, error) {
-	if page <= 0 {
-		page = 1
+	if page < 1 {
+		return CPOList{}, &ValidationError{Field: "page", Message: "must be >= 1"}
 	}
-	if perPage <= 0 {
-		perPage = 20
+	if perPage < 1 || perPage > 100 {
+		return CPOList{}, &ValidationError{Field: "per_page", Message: "must be between 1 and 100"}
 	}
-	if perPage > 100 {
-		return CPOList{}, &ValidationError{Field: "per_page", Message: "must be <= 100"}
+	var raw struct {
+		Data       []CPO       `json:"data"`
+		Pagination *Pagination `json:"pagination"`
 	}
-	var out CPOList
 	path := fmt.Sprintf("/cpos?page=%d&per_page=%d", page, perPage)
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, path, nil, &raw, false); err != nil {
 		return CPOList{}, err
 	}
-	return out, nil
+	if raw.Data == nil || raw.Pagination == nil {
+		return CPOList{}, &UpstreamError{Detail: "operators response missing data or pagination"}
+	}
+	return CPOList{Data: raw.Data, Pagination: *raw.Pagination}, nil
 }
 
 // ConnectorTypes returns the official list of supported connector standard codes.
 func (c *Client) ConnectorTypes(ctx context.Context) ([]CatalogItem, error) {
 	var out []CatalogItem
-	if err := c.doJSON(ctx, http.MethodGet, "/connector_types", nil, &out); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, "/connector_types", nil, &out, false); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		return nil, &UpstreamError{Detail: "connector_types response was null"}
 	}
 	return out, nil
 }
@@ -133,8 +151,11 @@ func (c *Client) ConnectorTypes(ctx context.Context) ([]CatalogItem, error) {
 // Facilities returns the catalog of nearby amenities (CAFE, HOTEL, PARKING_LOT, etc.).
 func (c *Client) Facilities(ctx context.Context) ([]CatalogItem, error) {
 	var out []CatalogItem
-	if err := c.doJSON(ctx, http.MethodGet, "/facilities", nil, &out); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, "/facilities", nil, &out, false); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		return nil, &UpstreamError{Detail: "facilities response was null"}
 	}
 	return out, nil
 }
@@ -142,8 +163,11 @@ func (c *Client) Facilities(ctx context.Context) ([]CatalogItem, error) {
 // PaymentMethods returns the catalog of supported payment methods.
 func (c *Client) PaymentMethods(ctx context.Context) ([]CatalogItem, error) {
 	var out []CatalogItem
-	if err := c.doJSON(ctx, http.MethodGet, "/payment_methods", nil, &out); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, "/payment_methods", nil, &out, false); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		return nil, &UpstreamError{Detail: "payment_methods response was null"}
 	}
 	return out, nil
 }
@@ -151,8 +175,11 @@ func (c *Client) PaymentMethods(ctx context.Context) ([]CatalogItem, error) {
 // RouteDefaults returns REVE's default route planner vehicle parameters.
 func (c *Client) RouteDefaults(ctx context.Context) (RouteDefaults, error) {
 	var out RouteDefaults
-	if err := c.doJSON(ctx, http.MethodGet, "/route_planner/parameters", nil, &out); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, "/route_planner/parameters", nil, &out, false); err != nil {
 		return RouteDefaults{}, err
+	}
+	if out.BatteryCapacity <= 0 || out.Consumption <= 0 {
+		return RouteDefaults{}, &UpstreamError{Detail: "route_planner/parameters response missing required fields"}
 	}
 	return out, nil
 }
@@ -183,6 +210,13 @@ func (c *Client) SearchNear(ctx context.Context, req NearRequest) (SearchResult,
 	}, &center, req.RadiusMeters)
 }
 
+func validateFiniteNonNeg(field string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return &ValidationError{Field: field, Message: "must be a finite number >= 0"}
+	}
+	return nil
+}
+
 func (c *Client) searchLocations(ctx context.Context, req BoxRequest, center *Point, radiusM float64) (SearchResult, error) {
 	if err := ValidatePoint(req.BBox.LatNE, req.BBox.LonNE); err != nil {
 		return SearchResult{}, err
@@ -193,16 +227,20 @@ func (c *Client) searchLocations(ctx context.Context, req BoxRequest, center *Po
 	if req.BBox.LatNE <= req.BBox.LatSW || req.BBox.LonNE <= req.BBox.LonSW {
 		return SearchResult{}, &ValidationError{Field: "bbox", Message: "northeast corner must be north and east of southwest corner"}
 	}
-	page := req.Page
-	if page <= 0 {
-		page = 1
+	if err := validateFiniteNonNeg("min_power", req.PowerMinKW); err != nil {
+		return SearchResult{}, err
 	}
-	perPage := req.PerPage
-	if perPage <= 0 {
-		perPage = 20
+	if err := validateFiniteNonNeg("max_power", req.PowerMaxKW); err != nil {
+		return SearchResult{}, err
 	}
-	if perPage > 100 {
-		return SearchResult{}, &ValidationError{Field: "per_page", Message: "must be <= 100"}
+	if req.PowerMinKW > 0 && req.PowerMaxKW > 0 && req.PowerMinKW > req.PowerMaxKW {
+		return SearchResult{}, &ValidationError{Field: "power", Message: "min_power must be <= max_power"}
+	}
+	if req.Page < 1 {
+		return SearchResult{}, &ValidationError{Field: "page", Message: "must be >= 1"}
+	}
+	if req.PerPage < 1 || req.PerPage > 100 {
+		return SearchResult{}, &ValidationError{Field: "per_page", Message: "must be between 1 and 100"}
 	}
 
 	payload := map[string]any{
@@ -211,15 +249,15 @@ func (c *Client) searchLocations(ctx context.Context, req BoxRequest, center *Po
 		"latitude_sw":  req.BBox.LatSW,
 		"longitude_sw": req.BBox.LonSW,
 	}
+	var normConnectors []string
 	if len(req.ConnectorTypes) > 0 {
-		norm := make([]string, 0, len(req.ConnectorTypes))
 		for _, ct := range req.ConnectorTypes {
 			if n := NormalizeConnectorCode(ct); n != "" {
-				norm = append(norm, n)
+				normConnectors = append(normConnectors, n)
 			}
 		}
-		if len(norm) > 0 {
-			payload["connector_types"] = norm
+		if len(normConnectors) > 0 {
+			payload["connector_types"] = normConnectors
 		}
 	}
 	if req.PowerMinKW > 0 {
@@ -240,54 +278,78 @@ func (c *Client) searchLocations(ctx context.Context, req BoxRequest, center *Po
 
 	var raw struct {
 		Data       []RawLocation `json:"data"`
-		Pagination Pagination    `json:"pagination"`
+		Pagination *Pagination   `json:"pagination"`
 	}
-	path := fmt.Sprintf("/locations?page=%d&per_page=%d", page, perPage)
-	if err := c.doJSON(ctx, http.MethodPost, path, payload, &raw); err != nil {
+	path := fmt.Sprintf("/locations?page=%d&per_page=%d", req.Page, req.PerPage)
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodPost, path, payload, &raw, false); err != nil {
 		return SearchResult{}, err
 	}
+	if raw.Data == nil || raw.Pagination == nil {
+		return SearchResult{}, &UpstreamError{Detail: "locations response missing data or pagination"}
+	}
+
+	criteria := &MatchCriteria{
+		ConnectorTypes: normConnectors,
+		PowerMinKW:     req.PowerMinKW,
+		PowerMaxKW:     req.PowerMaxKW,
+	}
+	hasCriteria := len(normConnectors) > 0 || req.PowerMinKW > 0 || req.PowerMaxKW > 0
 
 	locations := make([]Location, 0, len(raw.Data))
 	for _, rloc := range raw.Data {
-		loc := NormalizeLocation(rloc, center)
-		if req.AvailableOnly && loc.AvailableEVSEs == 0 {
-			continue
+		loc := normalizeLocationWithCriteria(rloc, center, criteria)
+		if center != nil && radiusM > 0 {
+			// Strict radius check on unrounded distance; exclude unknown coordinates.
+			if loc.DistanceMeters == nil || *loc.DistanceMeters > radiusM {
+				continue
+			}
+			rounded := math.Round(*loc.DistanceMeters)
+			loc.DistanceMeters = &rounded
 		}
-		if center != nil && radiusM > 0 && loc.DistanceMeters != nil && *loc.DistanceMeters > radiusM*1.15 {
-			// Keep bbox corner tolerance slightly loose so near edge results aren't unexpectedly dropped,
-			// but trim corners far outside the requested radius.
-			continue
+		if req.AvailableOnly {
+			if hasCriteria {
+				if loc.MatchingAvailableEVSEs == nil || *loc.MatchingAvailableEVSEs == 0 {
+					continue
+				}
+			} else if loc.AvailableEVSEs == 0 {
+				continue
+			}
 		}
 		locations = append(locations, loc)
 	}
 
 	if center != nil {
 		sort.SliceStable(locations, func(i, j int) bool {
-			di := mathInf(locations[i].DistanceMeters)
-			dj := mathInf(locations[j].DistanceMeters)
-			return di < dj
+			return mathInf(locations[i].DistanceMeters) < mathInf(locations[j].DistanceMeters)
 		})
 	}
 
+	hasMore := raw.Pagination.Next != nil || (raw.Pagination.TotalPages > 0 && raw.Pagination.Page < raw.Pagination.TotalPages)
 	return SearchResult{
-		Locations:  locations,
-		Pagination: raw.Pagination,
-		BBox:       req.BBox,
-		Center:     center,
-		RadiusM:    radiusM,
+		Locations:       locations,
+		ReturnedCount:   len(locations),
+		PageLocalFilter: center != nil || req.AvailableOnly,
+		HasMorePages:    hasMore,
+		Pagination:      *raw.Pagination,
+		BBox:            req.BBox,
+		Center:          center,
+		RadiusM:         radiusM,
 	}, nil
 }
 
-// Location returns full detail for a single location UUID.
+// Location returns full detail for a single location identifier.
 func (c *Client) Location(ctx context.Context, id string) (Location, error) {
 	id = strings.TrimSpace(id)
-	if id == "" || strings.ContainsAny(id, "/?# \t\n") {
-		return Location{}, &ValidationError{Field: "id", Message: "location id must be a non-empty identifier"}
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\?# \t\n\r") {
+		return Location{}, &ValidationError{Field: "id", Message: "location id must be a non-empty identifier without path separators"}
 	}
 	var raw RawLocation
 	path := "/locations/" + url.PathEscape(id)
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+	if err := c.doJSON(ctx, DefaultTimeout, http.MethodGet, path, nil, &raw, true); err != nil {
 		return Location{}, err
+	}
+	if strings.TrimSpace(raw.ID) == "" || !strings.EqualFold(strings.TrimSpace(raw.ID), id) {
+		return Location{}, &UpstreamError{Detail: fmt.Sprintf("location detail returned unexpected id %q for requested %q", raw.ID, id)}
 	}
 	return NormalizeLocation(raw, nil), nil
 }
@@ -311,14 +373,47 @@ func (c *Client) PlanRoute(ctx context.Context, req RouteRequest) (RoutePlan, er
 	}
 	stops = append(stops, req.Destination)
 
-	battery := defaultIfZero(req.BatteryCapacityKWh, 60)
-	maxPower := defaultIfZero(req.MaxPowerKW, 100)
-	consumption := defaultIfZero(req.ConsumptionKWh100, 20)
-	socOrigin := defaultIfZero(req.SOCOrigin, 100)
-	socDest := defaultIfZero(req.SOCDestination, 10)
-	socMin := defaultIfZero(req.SOCMin, 15)
-	socMax := defaultIfZero(req.SOCMax, 80)
-	stopRadius := defaultIfZero(req.StopRadiusMeters, 1000)
+	battery, err := resolvePositive("battery_capacity", req.BatteryCapacityKWh, 60)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	maxPower, err := resolvePositive("max_power", req.MaxPowerKW, 100)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	consumption, err := resolvePositive("consumption", req.ConsumptionKWh100, 20)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	socOrigin, err := resolvePercent("soc_origin", req.SOCOrigin, 100)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	socDest, err := resolvePercent("soc_destination", req.SOCDestination, 10)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	socMin, err := resolvePercent("soc_min", req.SOCMin, 15)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	socMax, err := resolvePercent("soc_max", req.SOCMax, 80)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	if socMin > socMax {
+		return RoutePlan{}, &ValidationError{Field: "soc_min", Message: "soc_min must be <= soc_max"}
+	}
+	stopRadius, err := resolvePositive("stop_radius", req.StopRadiusMeters, 1000)
+	if err != nil {
+		return RoutePlan{}, err
+	}
+	if stopRadius > maxSearchRadiusM {
+		return RoutePlan{}, &ValidationError{Field: "stop_radius", Message: fmt.Sprintf("must be <= %.0f meters", maxSearchRadiusM)}
+	}
+	if err := validateFiniteNonNeg("min_power", req.PowerMinKW); err != nil {
+		return RoutePlan{}, err
+	}
 
 	filters := map[string]any{}
 	if len(req.ConnectorTypes) > 0 {
@@ -350,13 +445,41 @@ func (c *Client) PlanRoute(ctx context.Context, req RouteRequest) (RoutePlan, er
 	}
 
 	var raw RawRouteResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/route_planner", payload, &raw); err != nil {
+	if err := c.doJSON(ctx, DefaultRouteTimeout, http.MethodPost, "/route_planner", payload, &raw, false); err != nil {
 		return RoutePlan{}, err
 	}
-	return NormalizeRoutePlan(req.Origin, req.Destination, raw), nil
+	return NormalizeRoutePlan(req.Origin, req.Destination, socDest, raw)
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, dest any) error {
+func resolvePositive(field string, ptr *float64, fallback float64) (float64, error) {
+	if ptr == nil {
+		return fallback, nil
+	}
+	v := *ptr
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0, &ValidationError{Field: field, Message: "must be a finite number > 0"}
+	}
+	return v, nil
+}
+
+func resolvePercent(field string, ptr *float64, fallback float64) (float64, error) {
+	if ptr == nil {
+		return fallback, nil
+	}
+	v := *ptr
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+		return 0, &ValidationError{Field: field, Message: "must be between 0 and 100"}
+	}
+	return v, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, defaultTimeout time.Duration, method, path string, reqBody any, dest any, allowNotFound bool) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultTimeout)
+		defer cancel()
+	}
+
 	var bodyBytes []byte
 	if reqBody != nil {
 		var err error
@@ -366,8 +489,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, d
 		}
 	}
 
-	err := c.doJSONOnce(ctx, method, path, bodyBytes, dest)
+	err := c.doJSONOnce(ctx, method, path, bodyBytes, dest, allowNotFound)
 	if err == nil || !isTransientError(ctx, err) {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= c.retryDelay+time.Second {
 		return err
 	}
 	if c.retryDelay > 0 {
@@ -377,10 +503,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, d
 		case <-time.After(c.retryDelay):
 		}
 	}
-	return c.doJSONOnce(ctx, method, path, bodyBytes, dest)
+	return c.doJSONOnce(ctx, method, path, bodyBytes, dest, allowNotFound)
 }
 
-func (c *Client) doJSONOnce(ctx context.Context, method, path string, bodyBytes []byte, dest any) error {
+func (c *Client) doJSONOnce(ctx context.Context, method, path string, bodyBytes []byte, dest any, allowNotFound bool) error {
 	var bodyReader io.Reader
 	if bodyBytes != nil {
 		bodyReader = bytes.NewReader(bodyBytes)
@@ -394,15 +520,23 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, bodyBytes 
 	if bodyBytes != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.apiKey != "" {
-		req.Header.Set("x-api-key", c.apiKey)
-	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return &UpstreamError{Detail: "request failed", Err: err}
 	}
 	defer resp.Body.Close()
+
+	// Classify 403/429 blocks at headers BEFORE reading the body so slow block responses
+	// never disguise a block as a body-read timeout.
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return &UpstreamError{
+			StatusCode: resp.StatusCode,
+			Blocked:    true,
+			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+			Detail:     http.StatusText(resp.StatusCode),
+		}
+	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
@@ -412,7 +546,7 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, bodyBytes 
 		return &UpstreamError{StatusCode: resp.StatusCode, Detail: "response exceeded size limit"}
 	}
 
-	if resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound && allowNotFound {
 		var apiErr struct {
 			StatusMessage string `json:"status_message"`
 			Message       string `json:"message"`
@@ -426,15 +560,12 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, bodyBytes 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		blocked := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
 		detail := http.StatusText(resp.StatusCode)
 		if len(respBody) > 0 && len(respBody) < 300 {
 			detail = strings.TrimSpace(string(respBody))
 		}
 		return &UpstreamError{
 			StatusCode: resp.StatusCode,
-			Blocked:    blocked,
-			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
 			Detail:     detail,
 		}
 	}
@@ -453,17 +584,17 @@ func isTransientError(ctx context.Context, err error) bool {
 	if !errors.As(err, &ue) || ue.Blocked {
 		return false
 	}
+	if ue.Detail == "invalid JSON response" || ue.Detail == "response exceeded size limit" {
+		return false
+	}
 	if ue.StatusCode == 0 {
-		return ue.Err != nil && !strings.Contains(ue.Detail, "JSON")
+		return ue.Err != nil
+	}
+	if ue.StatusCode == http.StatusOK && ue.Err != nil {
+		// Interrupted body read on a 200 response can be retried once.
+		return true
 	}
 	return ue.StatusCode >= 500 && ue.StatusCode <= 599
-}
-
-func defaultIfZero(v, fallback float64) float64 {
-	if v <= 0 {
-		return fallback
-	}
-	return v
 }
 
 func mathInf(p *float64) float64 {

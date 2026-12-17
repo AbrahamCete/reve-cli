@@ -8,9 +8,8 @@ conectores, disponibilidad OCPI y tarifas (`show`), planificador de rutas con pa
 y Windows; para usarla en local, sigue su README.
 
 No necesita cuenta ni clave de API y no guarda sesiones, cookies ni ficheros en la máquina. Solo lee: ninguna orden
-paga, reserva ni modifica nada. Tampoco instala servicios en segundo plano ni abre navegadores, ni intenta saltarse
-CAPTCHAs o protecciones anti-bot. Opcionalmente lee `REVE_API_KEY` para enviar `x-api-key` si se apunta a la API
-externa.
+paga, reserva ni modifica nada. Tampoco instala servicios en segundo plano ni abre navegadores, bloquea redirecciones
+cross-origin o downgrade HTTPS→HTTP, y nunca intenta saltarse CAPTCHAs o protecciones anti-bot.
 
 `reve mcp` sirve un servidor MCP por stdio con seis herramientas de solo lectura (`readOnlyHint: true`,
 `destructiveHint: false`): `reve_stats`, `reve_search_locations`, `reve_location_detail`, `reve_plan_route`,
@@ -21,9 +20,14 @@ externa.
 - Usa el endpoint público del frontend `https://www.mapareve.es/api/public/v1`, que no está documentado como API pública
   estable y puede cambiar sin aviso.
 - La disponibilidad en vivo (`AVAILABLE`, `CHARGING`, `OUTOFORDER`) y las tarifas dependen de cada operador OCPI; la CLI
-  muestra `status_updated_at` para evitar presentar disponibilidad como garantizada.
-- Ante errores transitorios `5xx`/red reintenta como máximo una vez; ante `403` o `429` se detiene inmediatamente sin
-  reintentar.
+  muestra `status_updated_at`, señala tarifas condicionadas (`conditional_price`) como cota inferior sin inventar IVA
+  cuando falta, y nunca presenta disponibilidad como garantizada.
+- En búsquedas (`near`, `box`), REVE pagina en origen antes del filtrado local por radio exacto y `--available` (sobre
+  el mismo EVSE compatible); la respuesta expone `returned_count`, `page_local_filter` y `has_more_pages`.
+- En `route`, las rutas vacías o inviables (0 tramos o SoC de llegada negativo/por debajo del mínimo) devuelven error
+  explícito (`no_route`, código de salida `3`) en lugar de éxito vacío.
+- Ante errores transitorios `5xx`/red reintenta como máximo una vez dentro del presupuesto de tiempo; ante `403` o `429`
+  clasifica en cabeceras y se detiene inmediatamente sin reintentar.
 - Los datos proceden de REVE / MITECO (RIPREE) y de los operadores de recarga (CPO).
 
 ## Solapes
